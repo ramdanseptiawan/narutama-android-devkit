@@ -1,0 +1,23 @@
+{
+  "templates": [
+    {
+      "id": "kotlin-compose-agp87",
+      "name": "Kotlin + Jetpack Compose Fixture",
+      "targetProfile": "agp87-api35-arm64",
+      "agp": "8.7.3",
+      "kotlin": "2.0.21",
+      "gradleWrapper": "8.9",
+      "compileSdk": 35,
+      "minSdk": 26
+    },
+    {
+      "id": "java-xml-agp87",
+      "name": "Java + Android Views XML Fixture",
+      "targetProfile": "agp87-api35-arm64",
+      "agp": "8.7.3",
+      "gradleWrapper": "8.9",
+      "compileSdk": 35,
+      "minSdk": 26
+    }
+  ]
+}

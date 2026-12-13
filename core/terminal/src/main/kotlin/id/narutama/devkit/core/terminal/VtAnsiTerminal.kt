@@ -1,0 +1,847 @@
+package id.narutama.devkit.core.terminal
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaMonoFont
+import java.net.URI
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
+
+data class VtCell(
+    val ch: Char = ' ',
+    val fgArgb: Long = DEFAULT_FG,
+    val bgArgb: Long = DEFAULT_BG,
+    val bold: Boolean = false,
+    val underline: Boolean = false,
+    val link: String? = null
+) {
+    companion object {
+        const val DEFAULT_FG = 0xFFE6EDF7L
+        const val DEFAULT_BG = 0x00000000L
+    }
+}
+
+private val WebUrl = Regex("""(?i)\bhttps?://[^\s<>"'`|▋\u001B]+""")
+private val TerminalLinkStyle = TextLinkStyles(
+    style = SpanStyle(color = Color(0xFF38BDF8), textDecoration = TextDecoration.Underline)
+)
+private val LoopbackHosts = setOf("localhost", "127.0.0.1", "[::1]")
+
+private fun webUri(value: String): URI? = runCatching { URI(value) }.getOrNull()?.takeIf {
+    (it.scheme.equals("https", ignoreCase = true) || it.scheme.equals("http", ignoreCase = true)) &&
+        it.host != null && it.rawUserInfo == null
+}
+
+private fun urlFromOutput(candidate: String): String? {
+    var url = candidate
+    for ((open, close) in listOf('(' to ')', '[' to ']', '{' to '}')) {
+        while (url.endsWith(close) && url.count { it == close } > url.count { it == open }) {
+            url = url.dropLast(1)
+        }
+    }
+    if ('?' !in url && '#' !in url) url = url.trimEnd('.', ',', ';', '!')
+    return url.takeIf { webUri(it) != null }
+}
+
+private fun annotateWebLinks(lines: List<AnnotatedString>, wrapped: List<Boolean>): List<AnnotatedString> {
+    val result = lines.toMutableList()
+    var first = 0
+    while (first < lines.size) {
+        var last = first
+        while (last < lines.lastIndex && wrapped[last]) last++
+        val text = if (first == last) lines[first].text else buildString {
+            for (row in first..last) append(lines[row].text)
+        }
+        val matches = WebUrl.findAll(text).mapNotNull { match ->
+            urlFromOutput(match.value)?.let { url -> match.range.first to url }
+        }.toList()
+        if (matches.isNotEmpty()) {
+            var offset = 0
+            for (row in first..last) {
+                val line = lines[row]
+                val next = offset + line.length
+                val additions = matches.mapNotNull { (start, url) ->
+                    val from = maxOf(start, offset) - offset
+                    val to = minOf(start + url.length, next) - offset
+                    if (from < to && line.getLinkAnnotations(from, to).isEmpty()) Triple(url, from, to) else null
+                }
+                if (additions.isNotEmpty()) {
+                    result[row] = AnnotatedString.Builder(line).apply {
+                        additions.forEach { (url, from, to) -> addLink(LinkAnnotation.Url(url, TerminalLinkStyle), from, to) }
+                    }.toAnnotatedString()
+                }
+                offset = next
+            }
+        }
+        first = last + 1
+    }
+    return result
+}
+
+/**
+ * Clean-room Apache-2.0 VT100/ANSI Virtual Terminal Emulator Buffer supporting:
+ * - Stateful streaming UTF-8 byte decoding across arbitrary WebSocket chunk boundaries
+ * - 16 ANSI colors, 256-color xterm palette (`38;5;n`), and 24-bit TrueColor (`38;2;r;g;b`)
+ * - Cursor positioning (`H`/`f`, `A`, `B`, `C`, `D`, `G`), Erase Display (`J`) & Line (`K`)
+ * - Alternate screen buffer (`?1049h` / `?1049l`) for TUI coding agents (`codex`, `claude`, `agy`)
+ * - Security: explicit rejection of OSC 52 clipboard escape injection (architecture.md §11.2, §15)
+ * - Bounded scrollback ring (default 10,000 lines — NFR-09)
+ */
+class VtAnsiTerminalBuffer(
+    cols: Int = 100,
+    rows: Int = 32,
+    private val maxScrollbackLines: Int = 10_000
+) {
+    var cols: Int = cols.coerceIn(20, 300)
+        private set
+    var rows: Int = rows.coerceIn(8, 150)
+        private set
+
+    var cursorRow: Int = 0
+        private set
+    var cursorCol: Int = 0
+        private set
+
+    var inAlternateScreen: Boolean = false
+        private set
+
+    var blockedOsc52Count: Int = 0
+        private set
+
+    private var primaryGrid = Array(this.rows) { Array(this.cols) { VtCell() } }
+    private var wrappedWidths = IntArray(this.rows)
+    private var savedPrimaryGrid: Array<Array<VtCell>>? = null
+    private var savedWrappedWidths: IntArray? = null
+    private var savedCursorRow = 0
+    private var savedCursorCol = 0
+    private var activeLink: String? = null
+    private var savedActiveLink: String? = null
+
+    private data class TerminalRow(val cells: List<VtCell>, val wrappedWidth: Int)
+
+    private val scrollback = ArrayDeque<TerminalRow>()
+
+    // Active SGR attributes
+    private var curFg = VtCell.DEFAULT_FG
+    private var curBg = VtCell.DEFAULT_BG
+    private var curBold = false
+    private var curUnderline = false
+
+    // Stateful UTF-8 decoder retaining trailing incomplete bytes across feedBytes() calls
+    private val utf8Decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPLACE)
+        .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    private var pendingUtf8Bytes = ByteArray(0)
+
+    // Parser state machine
+    private enum class ParseState { NORMAL, ESC, CSI, OSC, OSC_ESC }
+    private var parseState = ParseState.NORMAL
+    private val escParams = StringBuilder()
+    private var oscOverflow = false
+
+    @Synchronized
+    fun feedBytes(bytes: ByteArray): ByteArray {
+        if (bytes.isEmpty()) return ByteArray(0)
+        val combined = if (pendingUtf8Bytes.isEmpty()) bytes else pendingUtf8Bytes + bytes
+        val inBuf = ByteBuffer.wrap(combined)
+        val outBuf = CharBuffer.allocate(combined.size * 2 + 4)
+        utf8Decoder.decode(inBuf, outBuf, false)
+        pendingUtf8Bytes = if (inBuf.hasRemaining()) {
+            ByteArray(inBuf.remaining()).also { inBuf.get(it) }
+        } else {
+            ByteArray(0)
+        }
+        outBuf.flip()
+        val replies = StringBuilder()
+        for (i in 0 until outBuf.limit()) {
+            processChar(outBuf.get(i), replies)
+        }
+        return replies.toString().toByteArray(Charsets.US_ASCII)
+    }
+
+    @Synchronized
+    fun resize(newCols: Int, newRows: Int) {
+        val targetCols = newCols.coerceIn(20, 300)
+        val targetRows = newRows.coerceIn(8, 150)
+        if (targetCols == cols && targetRows == rows) return
+
+        val resized = Array(targetRows) { r ->
+            Array(targetCols) { c ->
+                if (r < rows && c < cols) primaryGrid[r][c] else VtCell()
+            }
+        }
+        primaryGrid = resized
+        wrappedWidths = IntArray(targetRows) { r -> wrappedWidths.getOrElse(r) { 0 }.takeIf { it <= targetCols } ?: 0 }
+        cols = targetCols
+        rows = targetRows
+        cursorRow = cursorRow.coerceIn(0, rows - 1)
+        cursorCol = cursorCol.coerceIn(0, cols - 1)
+    }
+
+    private fun processChar(ch: Char, replies: StringBuilder) {
+        when (parseState) {
+            ParseState.NORMAL -> when (ch) {
+                '\u001B' -> {
+                    escParams.clear()
+                    parseState = ParseState.ESC
+                }
+                '\r' -> cursorCol = 0
+                '\n' -> lineFeed()
+                '\b' -> cursorCol = (cursorCol - 1).coerceAtLeast(0)
+                '\t' -> {
+                    val nextStop = ((cursorCol / 4) + 1) * 4
+                    cursorCol = nextStop.coerceAtMost(cols - 1)
+                }
+                else -> if (ch >= ' ') putGraphicChar(ch)
+            }
+            ParseState.ESC -> when (ch) {
+                '[' -> {
+                    escParams.clear()
+                    parseState = ParseState.CSI
+                }
+                ']' -> {
+                    escParams.clear()
+                    oscOverflow = false
+                    parseState = ParseState.OSC
+                }
+                'c' -> {
+                    resetAttributes()
+                    activeLink = null
+                    clearScreen(2)
+                    cursorRow = 0
+                    cursorCol = 0
+                    parseState = ParseState.NORMAL
+                }
+                else -> parseState = ParseState.NORMAL
+            }
+            ParseState.CSI -> {
+                if (ch.code in 0x40..0x7E) {
+                    handleCsiSequence(escParams.toString(), ch, replies)
+                    parseState = ParseState.NORMAL
+                } else if (escParams.length < 128) {
+                    escParams.append(ch)
+                } else {
+                    parseState = ParseState.NORMAL
+                }
+            }
+            ParseState.OSC -> when (ch) {
+                '\u0007' -> {
+                    handleOscSequence(escParams.toString(), replies)
+                    parseState = ParseState.NORMAL
+                }
+                '\u001B' -> parseState = ParseState.OSC_ESC
+                else -> if (escParams.length < 8192) escParams.append(ch) else oscOverflow = true
+            }
+            ParseState.OSC_ESC -> {
+                if (ch == '\\') handleOscSequence(escParams.toString(), replies)
+                parseState = ParseState.NORMAL
+            }
+        }
+    }
+
+    private fun handleOscSequence(payload: String, replies: StringBuilder) {
+        // Block OSC 52 clipboard read/write attacks (architecture.md §11.2, §15)
+        if (payload.startsWith("52;")) {
+            blockedOsc52Count++
+            return
+        }
+        if (payload.startsWith("8;")) {
+            activeLink = if (oscOverflow) null else payload.split(';', limit = 3).getOrNull(2)
+                ?.takeIf { webUri(it) != null }
+            return
+        }
+        when (payload) {
+            "10;?" -> replies.append("\u001B]10;rgb:e6e6/eded/f7f7\u001B\\")
+            "11;?" -> replies.append("\u001B]11;rgb:0707/0a0a/0f0f\u001B\\")
+        }
+    }
+
+    private fun putGraphicChar(ch: Char) {
+        if (cursorCol >= cols) {
+            cursorCol = 0
+            lineFeed(softWrap = true)
+        }
+        primaryGrid[cursorRow][cursorCol] = VtCell(
+            ch = ch,
+            fgArgb = curFg,
+            bgArgb = curBg,
+            bold = curBold,
+            underline = curUnderline,
+            link = activeLink
+        )
+        cursorCol++
+    }
+
+    private fun lineFeed(softWrap: Boolean = false) {
+        wrappedWidths[cursorRow] = if (softWrap) cols else 0
+        if (cursorRow + 1 < rows) {
+            cursorRow++
+        } else {
+            if (!inAlternateScreen) {
+                scrollback.addLast(TerminalRow(primaryGrid[0].toList(), wrappedWidths[0]))
+                while (scrollback.size > maxScrollbackLines) {
+                    scrollback.removeFirst()
+                }
+            }
+            for (r in 1 until rows) {
+                primaryGrid[r - 1] = primaryGrid[r]
+                wrappedWidths[r - 1] = wrappedWidths[r]
+            }
+            primaryGrid[rows - 1] = Array(cols) { VtCell() }
+            wrappedWidths[rows - 1] = 0
+        }
+    }
+
+    private fun handleCsiSequence(rawParams: String, finalByte: Char, replies: StringBuilder) {
+        if (finalByte == 'c') {
+            when (rawParams) {
+                "", "0" -> replies.append("\u001B[?1;0c")
+                ">", ">0" -> replies.append("\u001B[>0;0;0c")
+            }
+            return
+        }
+        if (rawParams.startsWith("?")) {
+            val privCode = rawParams.removePrefix("?").toIntOrNull()
+            if (privCode == 1049 || privCode == 47 || privCode == 1047) {
+                if (finalByte == 'h' && !inAlternateScreen) {
+                    savedPrimaryGrid = Array(rows) { r -> primaryGrid[r].clone() }
+                    savedWrappedWidths = wrappedWidths.copyOf()
+                    savedActiveLink = activeLink
+                    savedCursorRow = cursorRow
+                    savedCursorCol = cursorCol
+                    primaryGrid = Array(rows) { Array(cols) { VtCell() } }
+                    wrappedWidths = IntArray(rows)
+                    activeLink = null
+                    cursorRow = 0
+                    cursorCol = 0
+                    inAlternateScreen = true
+                } else if (finalByte == 'l' && inAlternateScreen) {
+                    savedPrimaryGrid?.let { primaryGrid = it }
+                    savedPrimaryGrid = null
+                    wrappedWidths = savedWrappedWidths?.copyOf(rows) ?: IntArray(rows)
+                    savedWrappedWidths = null
+                    activeLink = savedActiveLink
+                    savedActiveLink = null
+                    cursorRow = savedCursorRow.coerceIn(0, rows - 1)
+                    cursorCol = savedCursorCol.coerceIn(0, cols - 1)
+                    inAlternateScreen = false
+                }
+            }
+            return
+        }
+
+        val nums = if (rawParams.isBlank()) emptyList()
+        else rawParams.split(';').map { it.toIntOrNull() ?: 0 }
+
+        when (finalByte) {
+            'm' -> applySgr(if (nums.isEmpty()) listOf(0) else nums)
+            'A' -> cursorRow = (cursorRow - (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtLeast(0)
+            'B' -> cursorRow = (cursorRow + (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtMost(rows - 1)
+            'C' -> cursorCol = (cursorCol + (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtMost(cols - 1)
+            'D' -> cursorCol = (cursorCol - (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtLeast(0)
+            'G' -> cursorCol = ((nums.firstOrNull()?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, cols - 1)
+            'H', 'f' -> {
+                val r = ((nums.getOrNull(0)?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, rows - 1)
+                val c = ((nums.getOrNull(1)?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, cols - 1)
+                cursorRow = r
+                cursorCol = c
+            }
+            'J' -> clearScreen(nums.firstOrNull() ?: 0)
+            'K' -> clearLine(nums.firstOrNull() ?: 0)
+            'n' -> when (rawParams) {
+                "5" -> replies.append("\u001B[0n")
+                "6" -> replies.append("\u001B[${cursorRow + 1};${cursorCol.coerceAtMost(cols - 1) + 1}R")
+            }
+        }
+    }
+
+    private fun clearScreen(mode: Int) {
+        when (mode) {
+            0 -> {
+                for (c in cursorCol until cols) primaryGrid[cursorRow][c] = VtCell()
+                for (r in (cursorRow + 1) until rows) primaryGrid[r] = Array(cols) { VtCell() }
+                wrappedWidths.fill(0, cursorRow, rows)
+            }
+            1 -> {
+                for (r in 0 until cursorRow) primaryGrid[r] = Array(cols) { VtCell() }
+                for (c in 0..cursorCol.coerceAtMost(cols - 1)) primaryGrid[cursorRow][c] = VtCell()
+                wrappedWidths.fill(0, 0, cursorRow + 1)
+            }
+            2, 3 -> {
+                primaryGrid = Array(rows) { Array(cols) { VtCell() } }
+                wrappedWidths.fill(0)
+                if (mode == 3) scrollback.clear()
+            }
+        }
+    }
+
+    private fun clearLine(mode: Int) {
+        wrappedWidths[cursorRow] = 0
+        when (mode) {
+            0 -> for (c in cursorCol until cols) primaryGrid[cursorRow][c] = VtCell()
+            1 -> for (c in 0..cursorCol.coerceAtMost(cols - 1)) primaryGrid[cursorRow][c] = VtCell()
+            2 -> primaryGrid[cursorRow] = Array(cols) { VtCell() }
+        }
+    }
+
+    private fun resetAttributes() {
+        curFg = VtCell.DEFAULT_FG
+        curBg = VtCell.DEFAULT_BG
+        curBold = false
+        curUnderline = false
+    }
+
+    private fun applySgr(codes: List<Int>) {
+        var i = 0
+        while (i < codes.size) {
+            when (val code = codes[i]) {
+                0 -> resetAttributes()
+                1 -> curBold = true
+                4 -> curUnderline = true
+                22 -> curBold = false
+                24 -> curUnderline = false
+                in 30..37 -> curFg = ansi16Color(code - 30, bright = curBold)
+                39 -> curFg = VtCell.DEFAULT_FG
+                in 40..47 -> curBg = ansi16Color(code - 40, bright = false)
+                49 -> curBg = VtCell.DEFAULT_BG
+                in 90..97 -> curFg = ansi16Color(code - 90, bright = true)
+                in 100..107 -> curBg = ansi16Color(code - 100, bright = true)
+                38, 48 -> {
+                    val isFg = code == 38
+                    val mode = codes.getOrNull(i + 1)
+                    if (mode == 5 && i + 2 < codes.size) {
+                        val color = xterm256Color(codes[i + 2])
+                        if (isFg) curFg = color else curBg = color
+                        i += 2
+                    } else if (mode == 2 && i + 4 < codes.size) {
+                        val r = codes[i + 2].coerceIn(0, 255)
+                        val g = codes[i + 3].coerceIn(0, 255)
+                        val b = codes[i + 4].coerceIn(0, 255)
+                        val argb = (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
+                        if (isFg) curFg = argb else curBg = argb
+                        i += 4
+                    }
+                }
+            }
+            i++
+        }
+    }
+
+    private fun ansi16Color(index: Int, bright: Boolean): Long {
+        val normal = longArrayOf(
+            0xFF1E293BL, // Black
+            0xFFF43F5EL, // Red
+            0xFF10B981L, // Green
+            0xFFF59E0BL, // Yellow
+            0xFF38BDF8L, // Blue
+            0xFFA78BFAL, // Magenta
+            0xFF2DD4BFL, // Cyan
+            0xFFE2E8F0L  // White
+        )
+        val hi = longArrayOf(
+            0xFF64748BL,
+            0xFFFB7185L,
+            0xFF34D399L,
+            0xFFFBBF24L,
+            0xFF7DD3FCL,
+            0xFFC4B5FDL,
+            0xFF5EEAD4L,
+            0xFFFFFFFFL
+        )
+        val arr = if (bright) hi else normal
+        return arr[index.coerceIn(0, 7)]
+    }
+
+    private fun xterm256Color(n: Int): Long {
+        val idx = n.coerceIn(0, 255)
+        if (idx < 8) return ansi16Color(idx, false)
+        if (idx < 16) return ansi16Color(idx - 8, true)
+        if (idx < 232) {
+            val cube = idx - 16
+            val r = (cube / 36) * 51
+            val g = ((cube % 36) / 6) * 51
+            val b = (cube % 6) * 51
+            return (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
+        }
+        val gray = 8 + (idx - 232) * 10
+        return (0xFFL shl 24) or (gray.toLong() shl 16) or (gray.toLong() shl 8) or gray.toLong()
+    }
+
+    @Synchronized
+    fun snapshotAnnotatedLines(): List<AnnotatedString> {
+        val combinedRows = mutableListOf<TerminalRow>()
+        if (!inAlternateScreen) {
+            combinedRows.addAll(scrollback)
+        }
+        var lastNonBlankRow = -1
+        for (r in 0 until rows) {
+            if (primaryGrid[r].any { it.ch != ' ' } || r == cursorRow) {
+                lastNonBlankRow = r
+            }
+        }
+        val activeLimit = (lastNonBlankRow + 1).coerceAtLeast(1)
+        for (r in 0 until activeLimit) {
+            combinedRows += TerminalRow(primaryGrid[r].toList(), wrappedWidths[r])
+        }
+
+        val lines = combinedRows.mapIndexed { rowIndex, row ->
+            val rowCells = row.cells
+            val isCursorLine = (inAlternateScreen && rowIndex == cursorRow) ||
+                (!inAlternateScreen && rowIndex == scrollback.size + cursorRow)
+            buildAnnotatedString {
+                val trimmedEnd = maxOf(rowCells.indexOfLast { it.ch != ' ' }, row.wrappedWidth - 1)
+                    .let { if (isCursorLine) maxOf(it, cursorCol) else it }
+                if (trimmedEnd < 0) return@buildAnnotatedString
+                var linkedUrl: String? = null
+                var linkStart = 0
+                for (c in 0..trimmedEnd.coerceAtMost(rowCells.lastIndex)) {
+                    val cell = rowCells[c]
+                    val isCursorCell = isCursorLine && c == cursorCol
+                    val start = length
+                    if (cell.link != linkedUrl) {
+                        linkedUrl?.let { addLink(LinkAnnotation.Url(it, TerminalLinkStyle), linkStart, start) }
+                        linkedUrl = cell.link
+                        linkStart = start
+                    }
+                    append(if (isCursorCell && cell.ch == ' ') '▋' else cell.ch)
+                    addStyle(
+                        SpanStyle(
+                            color = if (isCursorCell && cell.ch == ' ') Color(0xFF38BDF8) else Color(cell.fgArgb),
+                            background = if (cell.bgArgb != 0L) Color(cell.bgArgb) else Color.Unspecified,
+                            fontWeight = if (cell.bold) FontWeight.Bold else FontWeight.Normal,
+                            textDecoration = if (cell.underline) TextDecoration.Underline else TextDecoration.None
+                        ),
+                        start,
+                        start + 1
+                    )
+                }
+                linkedUrl?.let { addLink(LinkAnnotation.Url(it, TerminalLinkStyle), linkStart, length) }
+            }
+        }
+        return annotateWebLinks(lines, combinedRows.map { it.wrappedWidth > 0 })
+    }
+
+    @Synchronized
+    fun plainTextTranscript(): String =
+        snapshotAnnotatedLines().joinToString("\n") { it.text }
+}
+
+private data class AccessoryKey(val label: String, val payload: ByteArray)
+
+private val TerminalSpecialKeys = listOf(
+    AccessoryKey("ESC", byteArrayOf(0x1B)),
+    AccessoryKey("TAB", byteArrayOf(0x09)),
+    AccessoryKey("^C", byteArrayOf(0x03)),
+    AccessoryKey("^D", byteArrayOf(0x04)),
+    AccessoryKey("↑", "\u001B[A".toByteArray()),
+    AccessoryKey("↓", "\u001B[B".toByteArray()),
+    AccessoryKey("←", "\u001B[D".toByteArray()),
+    AccessoryKey("→", "\u001B[C".toByteArray()),
+    AccessoryKey("/", "/".toByteArray()),
+    AccessoryKey("-", "-".toByteArray())
+)
+
+@Composable
+fun NarutamaTerminalView(
+    lines: List<AnnotatedString>,
+    fontSizeSp: Int = 12,
+    showAccessoryBar: Boolean = true,
+    onSendBytes: (ByteArray) -> Unit,
+    onResizeGrid: (cols: Int, rows: Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val forge = LocalForgeColors.current
+    val density = LocalDensity.current
+    val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
+    val uriHandler = LocalUriHandler.current
+    val recentLink = remember(lines) {
+        val urls = lines.takeLast(30).asReversed().flatMap { line ->
+            line.getLinkAnnotations(0, line.length).asReversed().mapNotNull { (it.item as? LinkAnnotation.Url)?.url }
+        }
+        urls.firstOrNull { webUri(it)?.host?.lowercase() !in LoopbackHosts } ?: urls.firstOrNull()
+    }
+    var linkOpenFailed by remember(recentLink) { mutableStateOf(false) }
+
+    var inputCommand by remember { mutableStateOf("") }
+    var ctrlLatched by remember { mutableStateOf(false) }
+    var pendingMultilinePaste by remember { mutableStateOf<String?>(null) }
+    val submitInput = {
+        onSendBytes((inputCommand + "\r").toByteArray(Charsets.UTF_8))
+        inputCommand = ""
+    }
+
+    LaunchedEffect(lines.size) {
+        if (lines.isNotEmpty()) {
+            listState.animateScrollToItem(lines.lastIndex)
+        }
+    }
+
+    // Multiline paste warning dialog (architecture.md §11.2)
+    pendingMultilinePaste?.let { textToPaste ->
+        AlertDialog(
+            onDismissRequest = { pendingMultilinePaste = null },
+            title = { Text("Confirm Multiline Terminal Paste") },
+            text = {
+                Text(
+                    "Clipboard contains ${textToPaste.lines().size} lines, which may execute commands immediately in the shell:\n\n" +
+                        textToPaste.take(240)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        // Bracketed paste sequence
+                        val framed = "\u001B[200~$textToPaste\u001B[201~"
+                        onSendBytes(framed.toByteArray(Charsets.UTF_8))
+                        pendingMultilinePaste = null
+                    }
+                ) {
+                    Text("Paste Safely")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { pendingMultilinePaste = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF070A0F))
+    ) {
+        // VT100/ANSI Viewport
+        LazyColumn(
+            state = listState,
+            contentPadding = PaddingValues(12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onSizeChanged { size ->
+                    if (size.width > 0 && size.height > 0) {
+                        val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
+                        val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
+                        val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
+                        val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
+                        onResizeGrid(cols, rows)
+                    }
+                }
+        ) {
+            items(lines.size) { idx ->
+                Text(
+                    text = lines[idx],
+                    fontFamily = NarutamaMonoFont,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = (fontSizeSp + 5).sp
+                )
+            }
+        }
+
+        // Tactile Developer Terminal Accessory Key Bar (prd.md §7.2, AI-05)
+        if (showAccessoryBar) {
+            Surface(
+                color = forge.panelBg,
+                border = BorderStroke(1.dp, forge.hairlineBorder)
+            ) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(42.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    item {
+                        Surface(
+                            onClick = { ctrlLatched = !ctrlLatched },
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (ctrlLatched) forge.cyanFocus else forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, if (ctrlLatched) forge.cyanFocus else forge.hairlineBorder)
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                Text(
+                                    text = "CTRL",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = if (ctrlLatched) Color.Black else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    items(TerminalSpecialKeys) { key ->
+                        Surface(
+                            onClick = { onSendBytes(key.payload) },
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder)
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                Text(
+                                    text = key.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Surface(
+                            onClick = {
+                                val clip = clipboard.getText()?.text.orEmpty()
+                                if (clip.isNotEmpty()) {
+                                    if (clip.contains('\n') || clip.contains('\r')) {
+                                        pendingMultilinePaste = clip
+                                    } else {
+                                        onSendBytes(clip.toByteArray(Charsets.UTF_8))
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.ContentPaste,
+                                    contentDescription = "Paste into terminal",
+                                    modifier = Modifier.height(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Paste",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (recentLink != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    if (linkOpenFailed) "Could not open link" else webUri(recentLink)?.host.orEmpty(),
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                OutlinedButton(onClick = {
+                    linkOpenFailed = runCatching { uriHandler.openUri(recentLink) }.isFailure
+                }) { Text("Open in browser") }
+            }
+        }
+
+        // Keyboard / Prompt Input Bar
+        Surface(
+            color = forge.panelBg,
+            border = BorderStroke(1.dp, forge.hairlineBorder)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = inputCommand,
+                    onValueChange = { next ->
+                        if (ctrlLatched && next.length == 1) {
+                            val ch = next[0].uppercaseChar()
+                            if (ch in 'A'..'Z') {
+                                val ctrlByte = (ch.code - 64).toByte()
+                                onSendBytes(byteArrayOf(ctrlByte))
+                                ctrlLatched = false
+                                inputCommand = ""
+                                return@OutlinedTextField
+                            }
+                        }
+                        inputCommand = next
+                    },
+                    placeholder = {
+                        Text(
+                            if (ctrlLatched) "Press letter for CTRL+<key>..."
+                            else "Send prompt or shell command to PTY...",
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont)
+                        )
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = NarutamaMonoFont),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submitInput() }),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = submitInput) {
+                    Text("Enter")
+                }
+            }
+        }
+    }
+}

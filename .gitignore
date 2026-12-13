@@ -1,0 +1,33 @@
+# Android / Gradle
+.gradle/
+/.kotlin/
+/build/
+/app/build/
+/core/*/build/
+/feature/*/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.idsig
+*.aab
+*.ap_
+*.dex
+
+# Secrets & Signing Keys (SEC-02 / NFR-07)
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+
+# OS / Temp
+.DS_Store
+Thumbs.db
+captures/
+__pycache__/
+*.py[cod]
+
+# Separate Git repository
+/tjp-android/

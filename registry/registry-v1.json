@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "registryChannel": "v1.0-release-candidate",
+  "generatedAt": "2026-12-11T14:00:00Z",
+  "signatureAlgorithm": "Ed25519",
+  "publicKeyId": "narutama-registry-root-2026-v1",
+  "profiles": [
+    {
+      "id": "agp87-api35-arm64",
+      "jdk": "17.0.13",
+      "gradle": "8.9",
+      "agp": "8.7.3",
+      "compileSdk": 35,
+      "buildTools": "35.0.0",
+      "aapt2OverrideRequired": true,
+      "gradleProperties": {
+        "org.gradle.jvmargs": "-Xmx2048m -Dfile.encoding=UTF-8",
+        "org.gradle.daemon": "false",
+        "org.gradle.parallel": "false",
+        "org.gradle.workers.max": "2",
+        "org.gradle.vfs.watch": "false",
+        "kotlin.compiler.execution.strategy": "in-process"
+      },
+      "status": "candidate"
+    },
+    {
+      "id": "agp87-jdk21-arm64",
+      "jdk": "21.0.5",
+      "gradle": "8.10.2",
+      "agp": "8.7.3",
+      "compileSdk": 35,
+      "buildTools": "35.0.0",
+      "aapt2OverrideRequired": true,
+      "status": "experimental"
+    }
+  ],
+  "adapters": [
+    {
+      "agentId": "shell",
+      "adapterId": "termux-bash-pty",
+      "command": "bash",
+      "runtime": "termux-native",
+      "requiresPty": true,
+      "auth": "none",
+      "capabilities": { "sandboxVerified": false, "resumeVerified": true },
+      "status": "verified"
+    },
+    {
+      "agentId": "antigravity",
+      "adapterId": "agy-arm64-compat",
+      "command": "agy",
+      "runtime": "termux-native",
+      "requiresPty": true,
+      "auth": "provider-native-google",
+      "capabilities": { "sandboxVerified": false, "resumeVerified": false },
+      "status": "experimental"
+    },
+    {
+      "agentId": "codex",
+      "adapterId": "codex-native-arm64",
+      "command": "codex",
+      "runtime": "termux-native",
+      "requiresPty": true,
+      "auth": "provider-native-openai",
+      "capabilities": { "sandboxVerified": false, "resumeVerified": false },
+      "status": "candidate"
+    },
+    {
+      "agentId": "claude-code",
+      "adapterId": "claude-code-termux",
+      "command": "claude",
+      "runtime": "termux-native-or-proot",
+      "requiresPty": true,
+      "auth": "provider-native-anthropic",
+      "capabilities": { "sandboxVerified": false, "resumeVerified": false },
+      "status": "experimental"
+    },
+    {
+      "agentId": "opencode",
+      "adapterId": "opencode-multi-provider",
+      "command": "opencode",
+      "runtime": "termux-native",
+      "requiresPty": true,
+      "auth": "provider-native-byok",
+      "capabilities": { "sandboxVerified": false, "resumeVerified": false },
+      "status": "candidate"
+    }
+  ]
+}

@@ -1,0 +1,478 @@
+openapi: 3.1.0
+info:
+  title: Narutama Android DevKit Local Bridge API (devkitd)
+  version: 1.0.0
+  description: |
+    Loopback-only (`127.0.0.1:<ephemeral-port>`) pinned-TLS HTTP + WebSocket protocol
+    between the Narutama Android DevKit APK and the Termux companion runtime (`devkitd`).
+    All endpoints except `/v1/pair` require a Keystore-protected 256-bit Bearer token.
+    Wildcard binds, CORS, and cleartext transport are strictly prohibited.
+servers:
+  - url: https://127.0.0.1:{port}
+    variables:
+      port:
+        default: "49152"
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Scoped >=256-bit client session token issued via /v1/pair
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message, recoverable, requestId]
+      properties:
+        code:
+          type: string
+          examples: [STALE_REVISION, UNTRUSTED_PROJECT, BUSY_BUILD_LOCK, INVALID_PATH]
+        message:
+          type: string
+        recoverable:
+          type: boolean
+        requestId:
+          type: string
+        details:
+          type: object
+          description: Redacted diagnostic context (never exposes secrets or raw env)
+    PairRequest:
+      type: object
+      required: [oneTimeSecret, clientName, expectedCertSha256, nonce]
+      properties:
+        oneTimeSecret:
+          type: string
+        clientName:
+          type: string
+        expectedCertSha256:
+          type: string
+        nonce:
+          type: string
+    PairResponse:
+      type: object
+      required: [clientId, accessToken, certFingerprintSha256, bridgeProtocolVersion]
+      properties:
+        clientId:
+          type: string
+        accessToken:
+          type: string
+        certFingerprintSha256:
+          type: string
+        bridgeProtocolVersion:
+          type: integer
+    RuntimeCapabilities:
+      type: object
+      required:
+        - bridgeProtocolVersion
+        - runtimeMode
+        - hostAbi
+        - fileAccess
+        - pty
+        - resize
+        - cancelJob
+        - agentSandbox
+        - sdkProfiles
+        - artifactExport
+        - verifiedAgents
+      properties:
+        bridgeProtocolVersion:
+          type: integer
+          const: 1
+        runtimeMode:
+          type: string
+          enum: [COMPANION_NATIVE, COMPANION_PROOT, SANDBOX_SIMULATION]
+        hostAbi:
+          type: string
+          examples: [arm64-v8a]
+        fileAccess:
+          type: boolean
+        pty:
+          type: boolean
+        resize:
+          type: boolean
+        cancelJob:
+          type: boolean
+        agentSandbox:
+          type: boolean
+          description: False under Termux same-UID model unless independently verified
+        sdkProfiles:
+          type: array
+          items:
+            type: string
+        artifactExport:
+          type: boolean
+        verifiedAgents:
+          type: array
+          items:
+            type: string
+    BuildRequest:
+      type: object
+      required: [projectId, profileId, task, module, idempotencyKey]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        profileId:
+          type: string
+          examples: [agp87-api35-arm64]
+        task:
+          type: string
+          enum: [SYNC_PROJECT, ASSEMBLE_DEBUG, CLEAN, TEST_DEBUG_UNIT_TEST, BUNDLE_RELEASE, GENERATE_UNSIGNED_APK, GENERATE_UNSIGNED_AAB, GENERATE_SIGNED_APK, GENERATE_SIGNED_AAB]
+        module:
+          type: string
+          pattern: '^:([a-zA-Z0-9_-][a-zA-Z0-9_.-]*(:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*)?$'
+        variant:
+          type: [string, 'null']
+          description: Debuggable Android variant discovered by Gradle Sync. Applies to debug assembly and unit tests.
+        options:
+          type: object
+          properties:
+            maxHeapMiB:
+              type: integer
+              default: 2048
+            workers:
+              type: integer
+              default: 2
+            offline:
+              type: boolean
+              default: false
+            parallelProjects:
+              type: boolean
+              default: false
+        idempotencyKey:
+          type: string
+          format: uuid
+        signing:
+          type: [object, 'null']
+          writeOnly: true
+          description: Optional keystore for a signed release in the embedded runtime.
+          required: [keyStoreBase64, alias, storePassword, keyPassword]
+          properties:
+            keyStoreBase64:
+              type: string
+              contentEncoding: base64
+              description: A JKS or PKCS12 keystore up to 512 KiB before encoding.
+            alias:
+              type: string
+            storePassword:
+              type: string
+              format: password
+            keyPassword:
+              type: string
+              format: password
+    JobAccepted:
+      type: object
+      required: [jobId, status]
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [QUEUED, RUNNING]
+    JobEvent:
+      type: object
+      required: [seq, jobId, type, timestamp]
+      properties:
+        seq:
+          type: integer
+        jobId:
+          type: string
+        type:
+          type: string
+          enum: [STATE, LOG, DIAGNOSTIC, ARTIFACT]
+        stream:
+          type: string
+          enum: [stdout, stderr, system]
+        message:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+paths:
+  /v1/pair:
+    post:
+      security: []
+      summary: Enroll client after pinned TLS verification and single-use challenge
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PairRequest'
+      responses:
+        '200':
+          description: Client enrolled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PairResponse'
+        '401':
+          description: Invalid or expired one-time secret
+        '429':
+          description: Pairing rate limit exceeded
+  /v1/capabilities:
+    get:
+      summary: Negotiate protocol version and supported runtime capabilities
+      responses:
+        '200':
+          description: Capabilities payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeCapabilities'
+  /v1/doctor:
+    post:
+      summary: Execute active toolchain executable health probes
+      responses:
+        '200':
+          description: Structured sanitized doctor report
+  /v1/tools:
+    get:
+      summary: List toolchain profiles and installed component states
+      responses:
+        '200':
+          description: Profiles and component inventory
+  /v1/tools/install:
+    post:
+      summary: Start approved manifest-pinned component install job
+      responses:
+        '202':
+          description: Install job accepted
+  /v1/projects:
+    get:
+      summary: List canonical runtime workspaces
+      responses:
+        '200':
+          description: Registered workspace metadata
+    post:
+      summary: Create project from pinned template or approved HTTPS Git clone
+      responses:
+        '201':
+          description: Project created
+  /v1/projects/import:
+    post:
+      summary: Stream ZIP archive to staged validated extraction (zip-slip & bomb guarded)
+      responses:
+        '201':
+          description: Archive validated and promoted
+        '413':
+          description: Archive entry or uncompressed size cap exceeded
+  /v1/projects/{id}/files:
+    get:
+      summary: List directory entries relative to canonical project root
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: path
+          schema:
+            type: string
+            default: ""
+      responses:
+        '200':
+          description: Relative file entries
+        '403':
+          description: Path traversal or symlink escape rejected
+  /v1/projects/{id}/file:
+    get:
+      summary: Read file bytes and SHA-256 revision ETag
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: File content with ETag revision header
+    put:
+      summary: Conditional atomic file write guarded by If-Match revision
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: path
+          required: true
+          schema:
+            type: string
+        - in: header
+          name: If-Match
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: File atomically written, new revision returned
+        '412':
+          description: Conflict — external process or AI agent modified file since read
+  /v1/projects/{id}/file-actions:
+    post:
+      summary: Typed create, rename, or delete without shell interpolation
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: File action completed
+  /v1/projects/{id}/git/status:
+    get:
+      summary: Machine-readable porcelain v2 Git status
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Structured Git status
+  /v1/projects/{id}/git/diff:
+    get:
+      summary: Bounded unified Git diff for workspace changes
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Bounded unified diff hunks
+  /v1/projects/{id}/build-model:
+    get:
+      summary: Read cached Android application modules, build variants and preflight issues
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Cached model and freshness status. Submit SYNC_PROJECT to refresh it.
+  /v1/builds:
+    post:
+      summary: Submit managed Gradle build with ARM64 AAPT2 override and global lock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BuildRequest'
+      responses:
+        '202':
+          description: Managed build queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+        '403':
+          description: Project trust not granted
+        '400':
+          description: Project or Run target configuration needs attention
+        '409':
+          description: Another managed build is already active
+  /v1/jobs/{id}:
+    get:
+      summary: Retrieve current job snapshot
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Job snapshot
+  /v1/jobs/{id}/events:
+    get:
+      summary: Replay and live stream job events after sequence number (SSE or WebSocket)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: query
+          name: after
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Ordered job event stream
+  /v1/jobs/{id}/cancel:
+    post:
+      summary: Gracefully interrupt then escalate SIGTERM/SIGKILL to owned process group
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Cancellation requested
+  /v1/terminals:
+    post:
+      summary: Spawn PTY session for approved AI CLI adapter or POSIX shell in project cwd
+      responses:
+        '201':
+          description: PTY session created
+  /v1/terminals/{id}/stream:
+    get:
+      summary: Upgrade to duplex PTY WebSocket stream (see terminal-ws-protocol.md)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '101':
+          description: Switching Protocols to duplex PTY stream
+  /v1/terminals/{id}/stop:
+    post:
+      summary: Terminate PTY foreground and owned process group
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Process group signalled
+  /v1/artifacts/{id}:
+    get:
+      summary: Stream SHA-256 verified APK/AAB build artifact
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Binary artifact stream with X-Artifact-Sha256 header
+  /v1/clients/revoke:
+    post:
+      summary: Revoke pairing token and close active client streams
+      responses:
+        '200':
+          description: Client pairing revoked

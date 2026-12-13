@@ -1,0 +1,109 @@
+#include <dlfcn.h>
+#include <jni.h>
+#include <limits.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef jint (*CreateJavaVm)(JavaVM **, void **, void *);
+
+static int report_version(JNIEnv *env) {
+    jclass system = (*env)->FindClass(env, "java/lang/System");
+    jmethodID property = (*env)->GetStaticMethodID(env, system, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+    jstring key = (*env)->NewStringUTF(env, "java.version");
+    jstring version = (jstring) (*env)->CallStaticObjectMethod(env, system, property, key);
+    if ((*env)->ExceptionCheck(env) || !version) return 6;
+    const char *text = (*env)->GetStringUTFChars(env, version, NULL);
+    printf("openjdk version \"%s\"\n", text);
+    (*env)->ReleaseStringUTFChars(env, version, text);
+    return 0;
+}
+
+static int invoke_main(JNIEnv *env, char *main_class, int count, char **arguments) {
+    for (char *separator = main_class; *separator; ++separator) {
+        if (*separator == '.') *separator = '/';
+    }
+    jclass target = (*env)->FindClass(env, main_class);
+    if (!target) return 8;
+    jmethodID main_method = (*env)->GetStaticMethodID(env, target, "main", "([Ljava/lang/String;)V");
+    if (!main_method) return 9;
+    jclass string = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray args = (*env)->NewObjectArray(env, count, string, NULL);
+    for (int index = 0; index < count; ++index) {
+        jstring value = (*env)->NewStringUTF(env, arguments[index]);
+        (*env)->SetObjectArrayElement(env, args, index, value);
+        (*env)->DeleteLocalRef(env, value);
+    }
+    (*env)->CallStaticVoidMethod(env, target, main_method, args);
+    return (*env)->ExceptionCheck(env) ? 10 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (!mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL, M_HEAP_TAGGING_LEVEL_NONE)) {
+        fputs("Could not configure HotSpot pointer compatibility.\n", stderr);
+        return 2;
+    }
+    const char *home = getenv("JAVA_HOME");
+    if (!home) { fputs("Missing embedded JAVA_HOME\n", stderr); return 2; }
+    char jvm_path[PATH_MAX], java_home[PATH_MAX + 32], class_path[PATH_MAX + 32];
+    char user_home[PATH_MAX + 32], java_temp[PATH_MAX + 32], *main_class = NULL;
+    snprintf(jvm_path, sizeof(jvm_path), "%s/lib/server/libjvm.so", home);
+    snprintf(java_home, sizeof(java_home), "-Djava.home=%s", home);
+    snprintf(user_home, sizeof(user_home), "-Duser.home=%s", getenv("HOME") ? getenv("HOME") : home);
+    snprintf(java_temp, sizeof(java_temp), "-Djava.io.tmpdir=%s", getenv("TMPDIR") ? getenv("TMPDIR") : home);
+    void *library = dlopen(jvm_path, RTLD_NOW | RTLD_GLOBAL);
+    if (!library) { fprintf(stderr, "Loading HotSpot: %s\n", dlerror()); return 3; }
+    CreateJavaVm create_vm = (CreateJavaVm) dlsym(library, "JNI_CreateJavaVM");
+    if (!create_vm) { fprintf(stderr, "Finding JVM entry point: %s\n", dlerror()); return 4; }
+
+    JavaVMOption *options = calloc((size_t) argc + 16, sizeof(*options));
+    if (!options) return 4;
+    int count = 0, index = 1;
+    options[count++].optionString = java_home;
+    options[count++].optionString = user_home;
+    options[count++].optionString = java_temp;
+    options[count++].optionString = "-Xms32m";
+    options[count++].optionString = "-Xmx768m";
+    options[count++].optionString = "-Djava.awt.headless=true";
+    options[count++].optionString = "-Djdk.lang.Process.launchMechanism=FORK";
+    options[count++].optionString = "-Dorg.gradle.native=false";
+    options[count++].optionString = "-Dorg.gradle.vfs.watch=false";
+    const char *executable = strrchr(argv[0], '/');
+    executable = executable ? executable + 1 : argv[0];
+    char javac_class[] = "com.sun.tools.javac.Main";
+    char keytool_class[] = "sun.security.tools.keytool.Main";
+    if (!strcmp(executable, "javac")) main_class = javac_class;
+    if (!strcmp(executable, "keytool")) main_class = keytool_class;
+    char jlink_class[] = "jdk.tools.jlink.internal.Main";
+    char jmod_class[] = "jdk.tools.jmod.Main";
+    if (!strcmp(executable, "jmod")) { main_class = jmod_class; options[count++].optionString = "--add-modules=jdk.jlink"; }
+    if (!strcmp(executable, "jlink")) {
+        main_class = jlink_class;
+        options[count++].optionString = "--add-modules=jdk.jlink";
+    }
+    for (; !main_class && index < argc; ++index) {
+        char *arg = argv[index];
+        if (!strcmp(arg, "-version") || !strcmp(arg, "--version")) break;
+        if (!strcmp(arg, "-cp") || !strcmp(arg, "-classpath") || !strcmp(arg, "--class-path")) {
+            if (++index >= argc) return 2;
+            snprintf(class_path, sizeof(class_path), "-Djava.class.path=%s", argv[index]);
+            options[count++].optionString = class_path;
+        } else if (*arg == '-') {
+            options[count++].optionString = arg;
+        } else {
+            main_class = arg;
+            ++index;
+            break;
+        }
+    }
+    JavaVMInitArgs configuration = {.version = JNI_VERSION_1_6, .nOptions = count, .options = options,
+                                   .ignoreUnrecognized = JNI_FALSE};
+    JavaVM *vm = NULL;
+    JNIEnv *env = NULL;
+    jint status = create_vm(&vm, (void **) &env, &configuration);
+    if (status != JNI_OK) { fprintf(stderr, "Starting HotSpot: %d\n", status); return 5; }
+    int result = main_class ? invoke_main(env, main_class, argc - index, argv + index) : report_version(env);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
+    return (*vm)->DestroyJavaVM(vm) == JNI_OK ? result : 7;
+}

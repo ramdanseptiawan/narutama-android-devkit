@@ -1,0 +1,72 @@
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import org.gradle.api.tasks.compile.JavaCompile
+
+def androidSqlite = new File(System.getenv('NARUTAMA_SQLITE_NATIVE_336'))
+def replacementLock = new Object()
+def nativeEntry = 'org/sqlite/native/Linux/aarch64/libsqlitejdbc.so'
+
+def sha256 = { File file ->
+    def digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { input ->
+        byte[] buffer = new byte[8192]
+        for (int count = input.read(buffer); count != -1; count = input.read(buffer)) {
+            digest.update(buffer, 0, count)
+        }
+    }
+    digest.digest().encodeHex().toString()
+}
+
+def libraryHash = sha256(androidSqlite)
+def androidDriver = { File original ->
+    def key = "${sha256(original)}-${libraryHash}"
+    def directory = new File(gradle.gradleUserHomeDir, "narutama-sqlite/${key}")
+    def result = new File(directory, original.name)
+    synchronized (replacementLock) {
+        if (result.isFile()) return result
+        Files.createDirectories(directory.toPath())
+        def staged = Files.createTempFile(directory.toPath(), 'sqlite-', '.jar')
+        try {
+            def replaced = new ZipFile(original).withCloseable { jar ->
+                if (jar.getEntry(nativeEntry) == null) return false
+                new ZipOutputStream(Files.newOutputStream(staged)).withCloseable { out ->
+                    jar.entries().each { entry ->
+                        if (entry.name ==~ /(?i)META-INF\/[^\/]+\.(SF|RSA|DSA|EC)/) return
+                        out.putNextEntry(new ZipEntry(entry.name))
+                        if (entry.name == nativeEntry) {
+                            Files.copy(androidSqlite.toPath(), out)
+                        } else if (!entry.directory) {
+                            jar.getInputStream(entry).withCloseable { it.transferTo(out) }
+                        }
+                        out.closeEntry()
+                    }
+                }
+                true
+            }
+            if (!replaced) return original
+            Files.move(staged, result.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(staged)
+        }
+    }
+    result
+}
+
+gradle.projectsEvaluated {
+    gradle.rootProject.allprojects { project ->
+        project.tasks.withType(JavaCompile).configureEach { task ->
+            def original = task.options.annotationProcessorPath
+            if (original != null) {
+                task.options.annotationProcessorPath = project.files(project.providers.provider {
+                    original.files.collect {
+                        it.name in ['sqlite-jdbc-3.36.0.jar', 'jetified-sqlite-jdbc-3.36.0.jar'] ? androidDriver(it) : it
+                    }
+                })
+            }
+        }
+    }
+}

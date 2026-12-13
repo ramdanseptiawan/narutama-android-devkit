@@ -1,0 +1,41 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Fixed-path RUN_COMMAND entrypoint: ~/.narutama/bin/devkit-launch
+# Accepts strictly allowlisted subcommands — zero arbitrary shell evaluation.
+set -euo pipefail
+
+NARUTAMA_HOME="$HOME/.narutama"
+PID_FILE="$NARUTAMA_HOME/state/devkitd.pid"
+BRIDGE_BIN="$NARUTAMA_HOME/bin/devkitd"
+
+SUBCMD="${1:-status}"
+case "$SUBCMD" in
+  start)
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      echo "devkitd already running (PID $(cat "$PID_FILE"))"
+      exit 0
+    fi
+    nohup "$BRIDGE_BIN" --port 49152 --narutama-home "$NARUTAMA_HOME" >"$NARUTAMA_HOME/state/devkitd.log" 2>&1 &
+    echo $! >"$PID_FILE"
+    chmod 600 "$PID_FILE" "$NARUTAMA_HOME/state/devkitd.log"
+    ;;
+  stop)
+    if [ -f "$PID_FILE" ]; then
+      kill -TERM "$(cat "$PID_FILE")" 2>/dev/null || true
+      rm -f "$PID_FILE"
+    fi
+    ;;
+  status)
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+      echo "RUNNING"
+    else
+      echo "STOPPED"
+    fi
+    ;;
+  doctor)
+    java -version && aapt2 version && git --version
+    ;;
+  *)
+    echo "Disallowed devkit-launch subcommand" >&2
+    exit 2
+    ;;
+esac
