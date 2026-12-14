@@ -22,7 +22,7 @@ val localProps = Properties().apply {
 val defaultPayloadUrl = providers.gradleProperty("narutamaEmbeddedPayloadUrl").orNull
     ?: "https://github.com/ramdanseptiawan/narutama-android-devkit/releases/download/runtime-payload-v1/narutama-arm64-payload-v1.zip"
 val defaultPayloadSha256 = providers.gradleProperty("narutamaEmbeddedPayloadSha256").orNull
-    ?: "bce50c17df3d9c8815c754adbdee1f307e77a95e523e72f3d939514d3140b12f"
+    ?: "ca6b72e762074a4325469104d091027ba329145fd4627072ff5f07871bd57e3d"
 val cachedPayloadDir = rootProject.file(".gradle/narutama-arm64-payload-v1")
 
 val embeddedPayload: File = (
