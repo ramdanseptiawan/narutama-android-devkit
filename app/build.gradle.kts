@@ -1,3 +1,4 @@
+import java.util.Properties
 import java.util.zip.ZipFile
 
 plugins {
@@ -6,7 +7,15 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val embeddedPayload = providers.gradleProperty("narutamaEmbeddedPayload").orNull?.let { file(it) }
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use(::load)
+}
+val embeddedPayload = (
+    providers.gradleProperty("narutamaEmbeddedPayload").orNull
+        ?: localProps.getProperty("narutamaEmbeddedPayload")
+        ?: rootProject.file("../narutama-arm64-payload").takeIf { it.isDirectory }?.absolutePath
+)?.let { file(it) }
 val runtimeSources = listOf("devkitd.py", "openai_agent.py").map { rootProject.file("runtime/bridge/$it") }
 val verifyEmbeddedRuntimePayload by tasks.registering {
     description = "Checks the ARM64 runtime used by the installable Narutama APK."
