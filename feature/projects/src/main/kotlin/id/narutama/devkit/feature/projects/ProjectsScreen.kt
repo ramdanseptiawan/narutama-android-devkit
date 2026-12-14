@@ -1,6 +1,9 @@
 package id.narutama.devkit.feature.projects
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -17,30 +20,22 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -53,11 +48,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
+import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.designsystem.TelemetryStatusBar
 import id.narutama.devkit.core.designsystem.TrustBadge
 import id.narutama.devkit.core.model.DeviceTelemetry
@@ -227,12 +225,32 @@ fun ProjectsScreen(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Narutama Projects", style = MaterialTheme.typography.headlineMedium)
-                Text(
-                    "Build, edit, inspect Git diffs, and run AI coding CLIs directly on your Android device.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = forge.mutedText
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Projects", style = MaterialTheme.typography.headlineMedium)
+                        Text(
+                            text = if (projects.isEmpty()) "Build, edit, inspect Git diffs, and run AI CLIs on Android."
+                            else "${projects.size} local ARM64 workspace${if (projects.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = forge.mutedText
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Button(
+                        onClick = { showCreateDialog = true },
+                        shape = RoundedCornerShape(9.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Icon(NarutamaIcons.Plus, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("New App", maxLines = 1)
+                    }
+                }
+
                 telemetry?.let { tel ->
                     TelemetryStatusBar(
                         telemetry = tel,
@@ -242,56 +260,84 @@ fun ProjectsScreen(
                     val needsWarning = !tel.isArm64Supported || tel.isLowMemoryWarning || tel.isLowStorageWarning ||
                         !tel.thermalStatusLabel.equals("Nominal", ignoreCase = true)
                     if (needsWarning) {
-                        ForgeCard(accentBorder = forge.amberWarning) {
+                        Surface(
+                            color = forge.amberBg,
+                            border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.5f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
+                                Icon(
+                                    NarutamaIcons.AlertTriangle,
+                                    contentDescription = null,
+                                    tint = forge.amberWarning,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text("Device Resource Notice", style = MaterialTheme.typography.titleSmall, color = forge.amberWarning)
                                     val reasons = buildList {
                                         if (!tel.isArm64Supported) add("Unsupported ABI (${tel.hostAbi}): ARM64 required")
-                                        if (tel.isLowMemoryWarning) add("Low available RAM (${tel.availableRamMiB} MiB)")
-                                        if (tel.isLowStorageWarning) add("Low free storage (${tel.freeStorageMiB / 1024} GiB)")
-                                        if (!tel.thermalStatusLabel.equals("Nominal", ignoreCase = true)) add("Thermal state: ${tel.thermalStatusLabel}")
+                                        if (tel.isLowMemoryWarning) add("Low RAM (${tel.availableRamMiB} MiB)")
+                                        if (tel.isLowStorageWarning) add("Low storage (${tel.freeStorageMiB / 1024} GiB)")
+                                        if (!tel.thermalStatusLabel.equals("Nominal", ignoreCase = true)) add("Thermal: ${tel.thermalStatusLabel}")
                                     }.joinToString(" · ")
-                                    Text(reasons, style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
+                                    Text(reasons, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                                 if (!lowResourceMode && (tel.isLowMemoryWarning || !tel.thermalStatusLabel.equals("Nominal", ignoreCase = true))) {
-                                    FilledTonalButton(onClick = onEnableLowResourceMode) {
-                                        Text("Low-RAM Mode")
+                                    FilledTonalButton(
+                                        onClick = onEnableLowResourceMode,
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("Low-RAM", maxLines = 1)
                                     }
                                 }
                             }
                         }
                     }
                 }
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+
+                // Compact 3-button secondary import strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Button(onClick = { showCreateDialog = true }) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("New Template")
+                    FilledTonalButton(
+                        onClick = { showCloneDialog = true },
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(NarutamaIcons.CloneRepo, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Clone", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    FilledTonalButton(onClick = { showCloneDialog = true }) {
-                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Clone HTTPS")
+                    OutlinedButton(
+                        onClick = onImportProjectFolder,
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(NarutamaIcons.Folder, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Folder", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
-                    OutlinedButton(onClick = onImportProjectFolder) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import Folder")
-                    }
-                    OutlinedButton(onClick = onImportProjectZip) {
-                        Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Import ZIP")
+                    OutlinedButton(
+                        onClick = onImportProjectZip,
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(NarutamaIcons.ImportZip, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("ZIP", maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
+
                 if (!errorBanner.isNullOrBlank()) {
                     ForgeCard(accentBorder = forge.coralError) {
                         Text(errorBanner, color = forge.coralError, style = MaterialTheme.typography.bodySmall)
@@ -303,95 +349,240 @@ fun ProjectsScreen(
         if (projects.isEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 ForgeCard(accentBorder = forge.cyanFocus.copy(alpha = 0.45f)) {
-                    Text("Start Your First Android Workspace", style = MaterialTheme.typography.titleMedium)
+                    StatusPill(
+                        label = "READY TO BUILD ON ARM64",
+                        fgColor = forge.cyanFocus,
+                        bgColor = forge.cyanBg,
+                        showDot = false
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("Start your first Android workspace", style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "Create a ready-to-build Kotlin/Compose or Java/XML app, clone an HTTPS Git repository, or import an existing Android project folder or ZIP archive.",
+                        "Create a ready-to-build Kotlin/Compose or Java/XML app preconfigured for JDK 17, Gradle 9.1, AGP 9.0.1, and SDK 36, or clone an HTTPS Git repository.",
                         style = MaterialTheme.typography.bodySmall,
                         color = forge.mutedText
                     )
-                    Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { showCreateDialog = true }) { Text("Create Compose App") }
-                        OutlinedButton(onClick = { showCloneDialog = true }) { Text("Clone Repo") }
+                    Spacer(Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { showCreateDialog = true },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Create Compose App", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { showCloneDialog = true },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Clone Repo", maxLines = 1)
+                        }
                     }
                 }
             }
         }
 
         items(projects, key = { it.id }) { proj ->
-            ForgeCard {
+            val isTrusted = proj.trustState == TrustState.TRUSTED_EXECUTION
+            var menuExpanded by remember(proj.id) { mutableStateOf(false) }
+
+            ForgeCard(
+                accentBorder = if (!isTrusted) forge.amberWarning.copy(alpha = 0.45f) else null,
+                contentPadding = PaddingValues(14.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(proj.displayName, style = MaterialTheme.typography.titleMedium)
-                        if (proj.packageName.isNotBlank()) {
+                        Text(
+                            text = proj.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val subtitle = proj.remoteUrl?.removePrefix("https://")?.removePrefix("http://")
+                            ?: proj.packageName
+                        if (subtitle.isNotBlank()) {
                             Text(
-                                proj.packageName,
+                                text = subtitle,
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
-                                color = forge.mutedText
+                                color = if (proj.remoteUrl != null) forge.cyanFocus else forge.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                    TrustBadge(trustState = proj.trustState)
+                    Spacer(Modifier.width(8.dp))
+                    TrustBadge(
+                        trustState = proj.trustState,
+                        modifier = Modifier.clickable { trustReviewTarget = proj }
+                    )
                 }
 
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Template: ${proj.templateId} • Profile: ${proj.profileId} • Branch: ${proj.gitBranch}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = forge.mutedText
-                )
-                proj.remoteUrl?.let { url ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Origin: $url",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = forge.cyanFocus
+                Spacer(Modifier.height(10.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    StatusPill(
+                        label = proj.gitBranch,
+                        fgColor = forge.violetGit,
+                        bgColor = forge.violetBg,
+                        showDot = false
+                    )
+                    StatusPill(
+                        label = proj.templateId,
+                        fgColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        bgColor = MaterialTheme.colorScheme.surfaceVariant,
+                        showDot = false
+                    )
+                    StatusPill(
+                        label = proj.profileId,
+                        fgColor = forge.mutedText,
+                        bgColor = forge.panelBg,
+                        showDot = false
                     )
                 }
 
                 Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onOpenWorkspace(proj) }) {
-                            Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(16.dp))
+                    if (isTrusted) {
+                        Button(
+                            onClick = { onOpenWorkspace(proj) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(NarutamaIcons.IdeCode, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Open")
+                            Text("Open IDE", maxLines = 1)
                         }
-                        FilledTonalButton(onClick = { onQuickBuildProject(proj) }) {
-                            Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Build")
+                        FilledTonalButton(
+                            onClick = { onQuickBuildProject(proj) },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = forge.emeraldBg,
+                                contentColor = forge.emeraldVerified
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
+                        ) {
+                            Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Build", maxLines = 1)
                         }
-                        OutlinedButton(onClick = { trustReviewTarget = proj }) {
-                            Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Trust")
+                    } else {
+                        OutlinedButton(
+                            onClick = { onOpenWorkspace(proj) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(NarutamaIcons.IdeCode, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Inspect Code", maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = { trustReviewTarget = proj },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = forge.amberBg,
+                                contentColor = forge.amberWarning
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Icon(NarutamaIcons.ShieldTrust, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("Trust", maxLines = 1)
                         }
                     }
-                    Row {
-                        IconButton(onClick = {
-                            renameInput = proj.displayName
-                            renameTarget = proj
-                        }) {
-                            Icon(Icons.Default.Edit, contentDescription = "Rename project")
+
+                    Box {
+                        Surface(
+                            onClick = { menuExpanded = true },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            border = BorderStroke(1.dp, forge.hairlineBorder),
+                            modifier = Modifier.size(38.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    NarutamaIcons.MoreHorizontal,
+                                    contentDescription = "More workspace actions",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
-                        IconButton(onClick = { onChooseProjectFolder(proj) }) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = "Link output folder for ZIP & APKs")
-                        }
-                        IconButton(onClick = { onExportSanitizedZipClick(proj) }) {
-                            Icon(Icons.Default.Archive, contentDescription = "Export sanitized project ZIP")
-                        }
-                        IconButton(onClick = { deleteTarget = proj }) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete project", tint = forge.coralError)
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Rename Project") },
+                                leadingIcon = { Icon(NarutamaIcons.Edit, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    renameInput = proj.displayName
+                                    renameTarget = proj
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Link Output Folder") },
+                                leadingIcon = { Icon(NarutamaIcons.Folder, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onChooseProjectFolder(proj)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Export Sanitized ZIP") },
+                                leadingIcon = { Icon(NarutamaIcons.ExportSaf, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onExportSanitizedZipClick(proj)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Execution Trust Review") },
+                                leadingIcon = {
+                                    Icon(
+                                        NarutamaIcons.ShieldTrust,
+                                        contentDescription = null,
+                                        tint = forge.amberWarning,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    trustReviewTarget = proj
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Remove Workspace", color = forge.coralError) },
+                                leadingIcon = {
+                                    Icon(
+                                        NarutamaIcons.Trash,
+                                        contentDescription = null,
+                                        tint = forge.coralError,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    deleteTarget = proj
+                                }
+                            )
                         }
                     }
                 }

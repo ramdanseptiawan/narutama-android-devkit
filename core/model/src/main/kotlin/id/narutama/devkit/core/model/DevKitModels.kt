@@ -228,6 +228,7 @@ data class BuildOptions(
     val maxHeapMiB: Int = 2048,
     val workers: Int = 2,
     val offline: Boolean = false,
+    val offlineFirst: Boolean = true,
     val lowResourceProfile: Boolean = false,
     val parallelProjects: Boolean = false,
     val jdkMajor: Int? = null,

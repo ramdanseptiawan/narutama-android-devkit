@@ -16,13 +16,8 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Shield
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.designsystem.CompatibilityBadge
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.AgentAdapterInfo
@@ -76,9 +72,9 @@ fun AgentsManagerScreen(
 
                 ForgeCard(accentBorder = forge.amberWarning.copy(alpha = 0.5f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Shield, contentDescription = null, tint = forge.amberWarning)
+                        Icon(NarutamaIcons.ShieldTrust, contentDescription = null, tint = forge.amberWarning, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Same-UID & Cloud Context Transparency", style = MaterialTheme.typography.titleSmall)
+                        Text("Same-UID & Cloud Context Disclosure", style = MaterialTheme.typography.titleSmall, color = forge.amberWarning)
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -165,9 +161,10 @@ fun AgentsManagerScreen(
                             Button(
                                 onClick = { onLaunchAgentPty(agent.agentId) },
                                 enabled = activeProjectName != null,
+                                shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text("Open PTY (${agent.agentId.cliBinary})", maxLines = 1)
                             }
@@ -184,7 +181,10 @@ fun AgentsManagerScreen(
                     }
 
                     if (agent.agentId == AgentId.OPENAI_COMPATIBLE) {
-                        OutlinedButton(onClick = onConfigureOpenAiAgent) {
+                        OutlinedButton(
+                            onClick = onConfigureOpenAiAgent,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
                             Text("Configure", maxLines = 1)
                         }
                     }

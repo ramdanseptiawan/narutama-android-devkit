@@ -138,3 +138,174 @@ class BuildRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 while self.daemon.active_build_job_id is not None:
                     await asyncio.sleep(0)
                 self.assertEqual(self.daemon.get_job(job)["status"], "CANCELLED")
+
+    async def test_offline_first_auto_warms_cache_on_dependency_miss(self):
+        invocations: list[list[str]] = []
+
+        class FakeProcess:
+            def __init__(self, rc: int, stderr_lines: list[bytes]):
+                self.pid = 9900 + len(invocations)
+                self.returncode = rc
+                self.stdout = asyncio.StreamReader()
+                self.stderr = asyncio.StreamReader()
+                self.stdout.feed_eof()
+                for line in stderr_lines:
+                    self.stderr.feed_data(line)
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return self.returncode
+
+        async def spawn(*args, **kwargs):
+            invocations.append(list(args))
+            if len(invocations) == 1:
+                return FakeProcess(
+                    1,
+                    [b"> Could not resolve all files for configuration ':app:debugCompileClasspath'.\n",
+                     b"   > No cached version of com.example:newlib:1.0.0 available for offline mode.\n"],
+                )
+            return FakeProcess(0, [])
+
+        with (
+            patch.object(self.daemon, "_gradle_prefix", return_value=[sys.executable]),
+            patch("devkitd.asyncio.create_subprocess_exec", side_effect=spawn),
+        ):
+            job = await self.daemon.start_managed_build({
+                "projectId": self.project_id,
+                "task": "ASSEMBLE_DEBUG",
+                "options": {"offline": False, "offlineFirst": True},
+            })
+            while self.daemon.active_build_job_id is not None:
+                await asyncio.sleep(0.01)
+
+        self.assertEqual(self.daemon.get_job(job)["status"], "SUCCEEDED")
+        self.assertEqual(len(invocations), 2)
+        self.assertIn("--offline", invocations[0])
+        self.assertIn("-Pandroid.builder.sdkDownload=false", invocations[0])
+        self.assertTrue(any("offline-maven.gradle" in a for a in invocations[0]))
+        self.assertNotIn("--offline", invocations[1])
+        self.assertNotIn("-Pandroid.builder.sdkDownload=false", invocations[1])
+        self.assertTrue(any("offline-maven.gradle" in a for a in invocations[1]))
+
+    async def test_offline_first_does_not_retry_online_for_compile_errors(self):
+        invocations: list[list[str]] = []
+
+        class FakeProcess:
+            def __init__(self):
+                self.pid = 9950
+                self.returncode = 1
+                self.stdout = asyncio.StreamReader()
+                self.stderr = asyncio.StreamReader()
+                self.stdout.feed_eof()
+                self.stderr.feed_data(b"e: file:///MainActivity.kt:12:5 Unresolved reference: typo\n")
+                self.stderr.feed_eof()
+
+            async def wait(self):
+                return self.returncode
+
+        async def spawn(*args, **kwargs):
+            invocations.append(list(args))
+            return FakeProcess()
+
+        with (
+            patch.object(self.daemon, "_gradle_prefix", return_value=[sys.executable]),
+            patch("devkitd.asyncio.create_subprocess_exec", side_effect=spawn),
+        ):
+            job = await self.daemon.start_managed_build({
+                "projectId": self.project_id,
+                "task": "ASSEMBLE_DEBUG",
+                "options": {"offline": False, "offlineFirst": True},
+            })
+            while self.daemon.active_build_job_id is not None:
+                await asyncio.sleep(0.01)
+
+        self.assertEqual(self.daemon.get_job(job)["status"], "FAILED")
+        self.assertEqual(len(invocations), 1)
+        self.assertIn("--offline", invocations[0])
+
+    async def test_uncached_wrapper_warms_online_in_offline_first_and_falls_back_in_strict_offline_embedded(self):
+        wrapper_dir = self.root / "gradle" / "wrapper"
+        wrapper_dir.mkdir(parents=True, exist_ok=True)
+        (wrapper_dir / "gradle-wrapper.jar").write_bytes(b"PK\x03\x04")
+        (wrapper_dir / "gradle-wrapper.properties").write_text(
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\n",
+            encoding="utf-8",
+        )
+
+        # Offline-first: uncached remote wrapper starts online to warm cache
+        with patch.object(self.daemon, "_run_build_task", new_callable=AsyncMock):
+            job_warm = await self.daemon.start_managed_build({
+                "projectId": self.project_id,
+                "task": "SYNC_PROJECT",
+                "options": {"offline": False, "offlineFirst": True},
+            })
+            await asyncio.sleep(0)
+        self.assertNotIn("--offline", self.daemon.jobs[job_warm]["commandArgv"])
+        self.daemon.active_build_job_id = None
+
+        # Once cached, offline-first runs --offline
+        ok_marker = (
+            self.daemon.home_dir / "cache" / "gradle" / "wrapper" / "dists"
+            / "gradle-8.11.1-bin" / "abc123" / "gradle-8.11.1-bin.zip.ok"
+        )
+        ok_marker.parent.mkdir(parents=True, exist_ok=True)
+        ok_marker.touch()
+        with patch.object(self.daemon, "_run_build_task", new_callable=AsyncMock):
+            job_cached = await self.daemon.start_managed_build({
+                "projectId": self.project_id,
+                "task": "SYNC_PROJECT",
+                "options": {"offline": False, "offlineFirst": True},
+            })
+            await asyncio.sleep(0)
+        self.assertIn("--offline", self.daemon.jobs[job_cached]["commandArgv"])
+        self.daemon.active_build_job_id = None
+
+        # Strict offline in embedded mode with uncached wrapper falls back to bundled Gradle
+        ok_marker.unlink()
+        self.daemon.embedded = True
+        fake_jdk = self.daemon.home_dir / "fake-jdk"
+        (fake_jdk / "bin").mkdir(parents=True, exist_ok=True)
+        with (
+            patch.dict("os.environ", {
+                "JAVA_HOME": str(fake_jdk),
+                "NARUTAMA_GRADLE_LAUNCHER": "/bundled/gradle-launcher.jar",
+            }),
+            patch.object(self.daemon, "_run_build_task", new_callable=AsyncMock),
+        ):
+            job_strict = await self.daemon.start_managed_build({
+                "projectId": self.project_id,
+                "task": "SYNC_PROJECT",
+                "options": {"offline": True},
+            })
+            await asyncio.sleep(0)
+        argv_strict = self.daemon.jobs[job_strict]["commandArgv"]
+        self.assertIn("--offline", argv_strict)
+        self.assertIn("/bundled/gradle-launcher.jar", argv_strict)
+        self.assertIn("-Xmx2048m", argv_strict)
+
+    def test_doctor_reports_offline_cache_check(self):
+        report = self.daemon.build_doctor_report()
+        ids = [c["id"] for c in report["checks"]]
+        self.assertIn("offline-cache", ids)
+
+    def test_clear_caches_removes_gradle_maven_and_models_but_keeps_projects_and_guards_active_build(self):
+        gradle_item = self.daemon.home_dir / "cache" / "gradle" / "caches" / "modules-2" / "sample.jar"
+        maven_item = self.daemon.home_dir / "cache" / "maven" / "com" / "example" / "lib.jar"
+        model_item = self.daemon.state_dir / "build-models" / f"{self.project_id}.json"
+        for f, data in ((gradle_item, b"a" * 4096), (maven_item, b"b" * 2048), (model_item, b"{}")):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+
+        self.daemon.active_build_job_id = "job-busy1234"
+        with self.assertRaisesRegex(RuntimeError, "BUSY_BUILD_LOCK"):
+            self.daemon.clear_caches()
+
+        self.daemon.active_build_job_id = None
+        result = self.daemon.clear_caches()
+        self.assertGreaterEqual(result["clearedBytes"], 6146)
+        self.assertFalse(gradle_item.exists())
+        self.assertFalse(maven_item.exists())
+        self.assertFalse(model_item.exists())
+        self.assertTrue((self.daemon.home_dir / "cache" / "gradle").is_dir())
+        self.assertTrue((self.daemon.home_dir / "cache" / "maven").is_dir())
+        self.assertTrue((self.root / "settings.gradle.kts").is_file())

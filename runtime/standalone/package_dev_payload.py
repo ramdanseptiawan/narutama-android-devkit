@@ -67,6 +67,7 @@ def package(args):
             add_archive(payload, maven_archive, "maven")
         payload.write(Path(__file__).resolve().parents[1] / "bridge/devkitd.py", "devkitd.py")
         payload.write(Path(__file__).resolve().parents[1] / "bridge/openai_agent.py", "openai_agent.py")
+        payload.write(Path(__file__).with_name("offline-maven.gradle"), "gradle-support/offline-maven.gradle")
         if args.sqlite_jdbc_android:
             install_native(args.sqlite_jdbc_android.read_bytes(), "gradle-support/libsqlitejdbc.so", "file",
                            "libnarutama_sqlite_jdbc.so")

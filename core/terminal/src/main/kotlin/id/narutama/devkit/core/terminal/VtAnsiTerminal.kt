@@ -20,11 +20,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -38,10 +43,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -79,6 +90,7 @@ data class VtCell(
 }
 
 private val WebUrl = Regex("""(?i)\bhttps?://[^\s<>"'`|▋\u001B]+""")
+private val DeviceAuthCodeRegex = Regex("""\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b""")
 private val TerminalLinkStyle = TextLinkStyles(
     style = SpanStyle(color = Color(0xFF38BDF8), textDecoration = TextDecoration.Underline)
 )
@@ -162,8 +174,16 @@ class VtAnsiTerminalBuffer(
     var inAlternateScreen: Boolean = false
         private set
 
+    var applicationCursorKeys: Boolean = false
+        private set
+
     var blockedOsc52Count: Int = 0
         private set
+
+    private var scrollTop: Int = 0
+    private var scrollBottom: Int = this.rows - 1
+    private var savedDecCursorRow: Int = 0
+    private var savedDecCursorCol: Int = 0
 
     private var primaryGrid = Array(this.rows) { Array(this.cols) { VtCell() } }
     private var wrappedWidths = IntArray(this.rows)
@@ -231,8 +251,26 @@ class VtAnsiTerminalBuffer(
         wrappedWidths = IntArray(targetRows) { r -> wrappedWidths.getOrElse(r) { 0 }.takeIf { it <= targetCols } ?: 0 }
         cols = targetCols
         rows = targetRows
+        scrollTop = 0
+        scrollBottom = rows - 1
         cursorRow = cursorRow.coerceIn(0, rows - 1)
         cursorCol = cursorCol.coerceIn(0, cols - 1)
+    }
+
+    /**
+     * Translates outbound arrow/home/end CSI sequences to SS3 (`ESC O ...`) when
+     * the running TUI has enabled DECCKM Application Cursor Keys (`ESC[?1h`).
+     */
+    @Synchronized
+    fun translateOutboundBytes(bytes: ByteArray): ByteArray {
+        if (!applicationCursorKeys || bytes.size != 3) return bytes
+        if (bytes[0] == 0x1B.toByte() && bytes[1] == '['.code.toByte()) {
+            val ch = bytes[2].toInt().toChar()
+            if (ch in charArrayOf('A', 'B', 'C', 'D', 'H', 'F')) {
+                return byteArrayOf(0x1B, 'O'.code.toByte(), bytes[2])
+            }
+        }
+        return bytes
     }
 
     private fun processChar(ch: Char, replies: StringBuilder) {
@@ -261,9 +299,26 @@ class VtAnsiTerminalBuffer(
                     oscOverflow = false
                     parseState = ParseState.OSC
                 }
+                '7' -> {
+                    savedDecCursorRow = cursorRow
+                    savedDecCursorCol = cursorCol
+                    parseState = ParseState.NORMAL
+                }
+                '8' -> {
+                    cursorRow = savedDecCursorRow.coerceIn(0, rows - 1)
+                    cursorCol = savedDecCursorCol.coerceIn(0, cols - 1)
+                    parseState = ParseState.NORMAL
+                }
+                'M' -> {
+                    reverseIndex()
+                    parseState = ParseState.NORMAL
+                }
                 'c' -> {
                     resetAttributes()
                     activeLink = null
+                    applicationCursorKeys = false
+                    scrollTop = 0
+                    scrollBottom = rows - 1
                     clearScreen(2)
                     cursorRow = 0
                     cursorCol = 0
@@ -331,21 +386,54 @@ class VtAnsiTerminalBuffer(
 
     private fun lineFeed(softWrap: Boolean = false) {
         wrappedWidths[cursorRow] = if (softWrap) cols else 0
-        if (cursorRow + 1 < rows) {
+        if (cursorRow == scrollBottom) {
+            scrollRegionUp(scrollTop, scrollBottom, 1)
+        } else if (cursorRow + 1 < rows) {
             cursorRow++
         } else {
-            if (!inAlternateScreen) {
+            scrollRegionUp(0, rows - 1, 1)
+        }
+    }
+
+    private fun reverseIndex() {
+        if (cursorRow == scrollTop) {
+            scrollRegionDown(scrollTop, scrollBottom, 1)
+        } else if (cursorRow > 0) {
+            cursorRow--
+        }
+    }
+
+    private fun scrollRegionUp(top: Int, bottom: Int, count: Int) {
+        val t = top.coerceIn(0, rows - 1)
+        val b = bottom.coerceIn(t, rows - 1)
+        val n = count.coerceIn(1, b - t + 1)
+        repeat(n) {
+            if (!inAlternateScreen && t == 0 && b == rows - 1) {
                 scrollback.addLast(TerminalRow(primaryGrid[0].toList(), wrappedWidths[0]))
                 while (scrollback.size > maxScrollbackLines) {
                     scrollback.removeFirst()
                 }
             }
-            for (r in 1 until rows) {
-                primaryGrid[r - 1] = primaryGrid[r]
-                wrappedWidths[r - 1] = wrappedWidths[r]
+            for (r in t until b) {
+                primaryGrid[r] = primaryGrid[r + 1]
+                wrappedWidths[r] = wrappedWidths[r + 1]
             }
-            primaryGrid[rows - 1] = Array(cols) { VtCell() }
-            wrappedWidths[rows - 1] = 0
+            primaryGrid[b] = Array(cols) { VtCell() }
+            wrappedWidths[b] = 0
+        }
+    }
+
+    private fun scrollRegionDown(top: Int, bottom: Int, count: Int) {
+        val t = top.coerceIn(0, rows - 1)
+        val b = bottom.coerceIn(t, rows - 1)
+        val n = count.coerceIn(1, b - t + 1)
+        repeat(n) {
+            for (r in b downTo t + 1) {
+                primaryGrid[r] = primaryGrid[r - 1]
+                wrappedWidths[r] = wrappedWidths[r - 1]
+            }
+            primaryGrid[t] = Array(cols) { VtCell() }
+            wrappedWidths[t] = 0
         }
     }
 
@@ -358,30 +446,42 @@ class VtAnsiTerminalBuffer(
             return
         }
         if (rawParams.startsWith("?")) {
-            val privCode = rawParams.removePrefix("?").toIntOrNull()
-            if (privCode == 1049 || privCode == 47 || privCode == 1047) {
-                if (finalByte == 'h' && !inAlternateScreen) {
-                    savedPrimaryGrid = Array(rows) { r -> primaryGrid[r].clone() }
-                    savedWrappedWidths = wrappedWidths.copyOf()
-                    savedActiveLink = activeLink
-                    savedCursorRow = cursorRow
-                    savedCursorCol = cursorCol
-                    primaryGrid = Array(rows) { Array(cols) { VtCell() } }
-                    wrappedWidths = IntArray(rows)
-                    activeLink = null
-                    cursorRow = 0
-                    cursorCol = 0
-                    inAlternateScreen = true
-                } else if (finalByte == 'l' && inAlternateScreen) {
-                    savedPrimaryGrid?.let { primaryGrid = it }
-                    savedPrimaryGrid = null
-                    wrappedWidths = savedWrappedWidths?.copyOf(rows) ?: IntArray(rows)
-                    savedWrappedWidths = null
-                    activeLink = savedActiveLink
-                    savedActiveLink = null
-                    cursorRow = savedCursorRow.coerceIn(0, rows - 1)
-                    cursorCol = savedCursorCol.coerceIn(0, cols - 1)
-                    inAlternateScreen = false
+            val privCodes = rawParams.removePrefix("?").split(';').mapNotNull { it.toIntOrNull() }
+            for (privCode in privCodes) {
+                when (privCode) {
+                    1 -> {
+                        if (finalByte == 'h') applicationCursorKeys = true
+                        else if (finalByte == 'l') applicationCursorKeys = false
+                    }
+                    1049, 47, 1047 -> {
+                        if (finalByte == 'h' && !inAlternateScreen) {
+                            savedPrimaryGrid = Array(rows) { r -> primaryGrid[r].clone() }
+                            savedWrappedWidths = wrappedWidths.copyOf()
+                            savedActiveLink = activeLink
+                            savedCursorRow = cursorRow
+                            savedCursorCol = cursorCol
+                            primaryGrid = Array(rows) { Array(cols) { VtCell() } }
+                            wrappedWidths = IntArray(rows)
+                            activeLink = null
+                            scrollTop = 0
+                            scrollBottom = rows - 1
+                            cursorRow = 0
+                            cursorCol = 0
+                            inAlternateScreen = true
+                        } else if (finalByte == 'l' && inAlternateScreen) {
+                            savedPrimaryGrid?.let { primaryGrid = it }
+                            savedPrimaryGrid = null
+                            wrappedWidths = savedWrappedWidths?.copyOf(rows) ?: IntArray(rows)
+                            savedWrappedWidths = null
+                            activeLink = savedActiveLink
+                            savedActiveLink = null
+                            scrollTop = 0
+                            scrollBottom = rows - 1
+                            cursorRow = savedCursorRow.coerceIn(0, rows - 1)
+                            cursorCol = savedCursorCol.coerceIn(0, cols - 1)
+                            inAlternateScreen = false
+                        }
+                    }
                 }
             }
             return
@@ -396,12 +496,64 @@ class VtAnsiTerminalBuffer(
             'B' -> cursorRow = (cursorRow + (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtMost(rows - 1)
             'C' -> cursorCol = (cursorCol + (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtMost(cols - 1)
             'D' -> cursorCol = (cursorCol - (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtLeast(0)
+            'E' -> {
+                cursorRow = (cursorRow + (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtMost(rows - 1)
+                cursorCol = 0
+            }
+            'F' -> {
+                cursorRow = (cursorRow - (nums.firstOrNull()?.coerceAtLeast(1) ?: 1)).coerceAtLeast(0)
+                cursorCol = 0
+            }
             'G' -> cursorCol = ((nums.firstOrNull()?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, cols - 1)
+            'd' -> cursorRow = ((nums.firstOrNull()?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, rows - 1)
             'H', 'f' -> {
                 val r = ((nums.getOrNull(0)?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, rows - 1)
                 val c = ((nums.getOrNull(1)?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, cols - 1)
                 cursorRow = r
                 cursorCol = c
+            }
+            'r' -> {
+                val top = ((nums.getOrNull(0)?.coerceAtLeast(1) ?: 1) - 1).coerceIn(0, rows - 1)
+                val bottom = ((nums.getOrNull(1)?.takeIf { it > 0 } ?: rows) - 1).coerceIn(top, rows - 1)
+                scrollTop = top
+                scrollBottom = bottom
+                cursorRow = 0
+                cursorCol = 0
+            }
+            's' -> {
+                savedDecCursorRow = cursorRow
+                savedDecCursorCol = cursorCol
+            }
+            'u' -> {
+                cursorRow = savedDecCursorRow.coerceIn(0, rows - 1)
+                cursorCol = savedDecCursorCol.coerceIn(0, cols - 1)
+            }
+            'L' -> if (cursorRow in scrollTop..scrollBottom) {
+                scrollRegionDown(cursorRow, scrollBottom, nums.firstOrNull()?.coerceAtLeast(1) ?: 1)
+            }
+            'M' -> if (cursorRow in scrollTop..scrollBottom) {
+                scrollRegionUp(cursorRow, scrollBottom, nums.firstOrNull()?.coerceAtLeast(1) ?: 1)
+            }
+            'S' -> scrollRegionUp(scrollTop, scrollBottom, nums.firstOrNull()?.coerceAtLeast(1) ?: 1)
+            'T' -> scrollRegionDown(scrollTop, scrollBottom, nums.firstOrNull()?.coerceAtLeast(1) ?: 1)
+            'P' -> {
+                val n = (nums.firstOrNull()?.coerceAtLeast(1) ?: 1).coerceAtMost(cols - cursorCol)
+                val row = primaryGrid[cursorRow]
+                for (c in cursorCol until cols - n) row[c] = row[c + n]
+                for (c in (cols - n).coerceAtLeast(cursorCol) until cols) row[c] = VtCell()
+                wrappedWidths[cursorRow] = 0
+            }
+            '@' -> {
+                val n = (nums.firstOrNull()?.coerceAtLeast(1) ?: 1).coerceAtMost(cols - cursorCol)
+                val row = primaryGrid[cursorRow]
+                for (c in cols - 1 downTo cursorCol + n) row[c] = row[c - n]
+                for (c in cursorCol until (cursorCol + n).coerceAtMost(cols)) row[c] = VtCell()
+                wrappedWidths[cursorRow] = 0
+            }
+            'X' -> {
+                val n = (nums.firstOrNull()?.coerceAtLeast(1) ?: 1).coerceAtMost(cols - cursorCol)
+                val row = primaryGrid[cursorRow]
+                for (c in cursorCol until (cursorCol + n).coerceAtMost(cols)) row[c] = VtCell()
             }
             'J' -> clearScreen(nums.firstOrNull() ?: 0)
             'K' -> clearLine(nums.firstOrNull() ?: 0)
@@ -586,16 +738,15 @@ class VtAnsiTerminalBuffer(
 private data class AccessoryKey(val label: String, val payload: ByteArray)
 
 private val TerminalSpecialKeys = listOf(
-    AccessoryKey("ESC", byteArrayOf(0x1B)),
-    AccessoryKey("TAB", byteArrayOf(0x09)),
-    AccessoryKey("RET", byteArrayOf(0x0D)),
-    AccessoryKey("BKSP", byteArrayOf(0x7F)),
-    AccessoryKey("^C", byteArrayOf(0x03)),
-    AccessoryKey("^D", byteArrayOf(0x04)),
     AccessoryKey("↑", "\u001B[A".toByteArray()),
     AccessoryKey("↓", "\u001B[B".toByteArray()),
     AccessoryKey("←", "\u001B[D".toByteArray()),
     AccessoryKey("→", "\u001B[C".toByteArray()),
+    AccessoryKey("ESC", byteArrayOf(0x1B)),
+    AccessoryKey("TAB", byteArrayOf(0x09)),
+    AccessoryKey("BKSP", byteArrayOf(0x7F)),
+    AccessoryKey("^C", byteArrayOf(0x03)),
+    AccessoryKey("^D", byteArrayOf(0x04)),
     AccessoryKey("HOME", "\u001B[H".toByteArray()),
     AccessoryKey("END", "\u001B[F".toByteArray()),
     AccessoryKey("/", "/".toByteArray()),
@@ -619,18 +770,48 @@ fun NarutamaTerminalView(
     val clipboard = LocalClipboardManager.current
     val uriHandler = LocalUriHandler.current
     val recentLink = remember(lines) {
-        val urls = lines.takeLast(30).asReversed().flatMap { line ->
+        val urls = lines.takeLast(40).asReversed().flatMap { line ->
             line.getLinkAnnotations(0, line.length).asReversed().mapNotNull { (it.item as? LinkAnnotation.Url)?.url }
         }
         urls.firstOrNull { webUri(it)?.host?.lowercase() !in LoopbackHosts } ?: urls.firstOrNull()
     }
+    val recentDeviceCode = remember(lines) {
+        val recentText = lines.takeLast(25).joinToString("\n") { it.text }
+        if (recentText.contains("code", ignoreCase = true) ||
+            recentText.contains("login", ignoreCase = true) ||
+            recentText.contains("auth", ignoreCase = true) ||
+            recentText.contains("device", ignoreCase = true)
+        ) {
+            DeviceAuthCodeRegex.findAll(recentText).lastOrNull()?.groupValues?.getOrNull(1)
+        } else null
+    }
     var linkOpenFailed by remember(recentLink) { mutableStateOf(false) }
+    var copiedFeedback by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback != null) {
+            delay(1800)
+            copiedFeedback = null
+        }
+    }
 
     var inputCommand by remember { mutableStateOf("") }
     var ctrlLatched by remember { mutableStateOf(false) }
     var directKeyMode by remember { mutableStateOf(false) }
     var pendingMultilinePaste by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val triggerPaste = {
+        val clip = clipboard.getText()?.text.orEmpty()
+        if (clip.isNotEmpty()) {
+            if (clip.contains('\n') || clip.contains('\r')) {
+                pendingMultilinePaste = clip
+            } else if (directKeyMode) {
+                onSendBytes(clip.toByteArray(Charsets.UTF_8))
+            } else {
+                inputCommand += clip
+            }
+        }
+    }
     val isAtBottom by remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
@@ -661,15 +842,25 @@ fun NarutamaTerminalView(
                 )
             },
             confirmButton = {
-                Button(
-                    onClick = {
-                        // Bracketed paste sequence
-                        val framed = "\u001B[200~$textToPaste\u001B[201~"
-                        onSendBytes(framed.toByteArray(Charsets.UTF_8))
-                        pendingMultilinePaste = null
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(
+                        onClick = {
+                            val framed = "\u001B[200~$textToPaste\u001B[201~"
+                            onSendBytes(framed.toByteArray(Charsets.UTF_8))
+                            pendingMultilinePaste = null
+                        }
+                    ) {
+                        Text("Paste")
                     }
-                ) {
-                    Text("Paste Safely")
+                    Button(
+                        onClick = {
+                            val framed = "\u001B[200~$textToPaste\u001B[201~\r"
+                            onSendBytes(framed.toByteArray(Charsets.UTF_8))
+                            pendingMultilinePaste = null
+                        }
+                    ) {
+                        Text("Paste & Enter")
+                    }
                 }
             },
             dismissButton = {
@@ -691,28 +882,30 @@ fun NarutamaTerminalView(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            LazyColumn(
-                state = listState,
-                contentPadding = PaddingValues(12.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .onSizeChanged { size ->
-                        if (size.width > 0 && size.height > 0) {
-                            val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
-                            val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
-                            val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
-                            val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
-                            onResizeGrid(cols, rows)
+            SelectionContainer(modifier = Modifier.fillMaxSize()) {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { size ->
+                            if (size.width > 0 && size.height > 0) {
+                                val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
+                                val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
+                                val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
+                                val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
+                                onResizeGrid(cols, rows)
+                            }
                         }
+                ) {
+                    items(lines.size) { idx ->
+                        Text(
+                            text = lines[idx],
+                            fontFamily = NarutamaMonoFont,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp + 5).sp
+                        )
                     }
-            ) {
-                items(lines.size) { idx ->
-                    Text(
-                        text = lines[idx],
-                        fontFamily = NarutamaMonoFont,
-                        fontSize = fontSizeSp.sp,
-                        lineHeight = (fontSizeSp + 5).sp
-                    )
                 }
             }
             if (!isAtBottom && lines.isNotEmpty()) {
@@ -751,6 +944,79 @@ fun NarutamaTerminalView(
                 ) {
                     item {
                         Surface(
+                            onClick = submitInput,
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.cyanBg,
+                            border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.65f))
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                Text(
+                                    text = "↵ Enter",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = forge.cyanFocus
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Surface(
+                            onClick = triggerPaste,
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.ContentPaste,
+                                    contentDescription = "Paste into terminal",
+                                    modifier = Modifier.height(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Paste",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont)
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Surface(
+                            onClick = {
+                                val text = lines.joinToString("\n") { it.text }.trimEnd()
+                                if (text.isNotEmpty()) {
+                                    clipboard.setText(AnnotatedString(text))
+                                    copiedFeedback = "Terminal output copied"
+                                }
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.ContentCopy,
+                                    contentDescription = "Copy terminal output",
+                                    modifier = Modifier.height(14.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = "Copy",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont)
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        Surface(
                             onClick = { ctrlLatched = !ctrlLatched },
                             shape = RoundedCornerShape(6.dp),
                             color = if (ctrlLatched) forge.cyanFocus else forge.elevatedCardBg,
@@ -782,60 +1048,109 @@ fun NarutamaTerminalView(
                             }
                         }
                     }
+                }
+            }
+        }
 
-                    item {
-                        Surface(
-                            onClick = {
-                                val clip = clipboard.getText()?.text.orEmpty()
-                                if (clip.isNotEmpty()) {
-                                    if (clip.contains('\n') || clip.contains('\r')) {
-                                        pendingMultilinePaste = clip
-                                    } else {
-                                        onSendBytes(clip.toByteArray(Charsets.UTF_8))
-                                    }
-                                }
-                            },
-                            shape = RoundedCornerShape(6.dp),
-                            color = forge.elevatedCardBg,
-                            border = BorderStroke(1.dp, forge.hairlineBorder)
+        if (recentLink != null || recentDeviceCode != null || copiedFeedback != null) {
+            Surface(
+                color = forge.cyanBg,
+                border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (recentLink != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (linkOpenFailed) "Could not open browser" else "Agent / Login Link Detected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (linkOpenFailed) forge.amberWarning else forge.cyanFocus
+                                )
+                                Text(
+                                    text = recentLink,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    clipboard.setText(AnnotatedString(recentLink))
+                                    copiedFeedback = "Link copied"
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Copy URL", style = MaterialTheme.typography.labelSmall)
+                            }
+                            Button(
+                                onClick = {
+                                    linkOpenFailed = runCatching { uriHandler.openUri(recentLink) }.isFailure
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.ContentPaste,
-                                    contentDescription = "Paste into terminal",
-                                    modifier = Modifier.height(14.dp)
+                                    Icons.Default.OpenInBrowser,
+                                    contentDescription = null,
+                                    modifier = Modifier.height(15.dp)
                                 )
                                 Spacer(Modifier.width(4.dp))
+                                Text("Open", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                    if (recentDeviceCode != null || copiedFeedback != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (recentDeviceCode != null) {
+                                Surface(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(recentDeviceCode))
+                                        copiedFeedback = "Device code $recentDeviceCode copied"
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = forge.emeraldBg,
+                                    border = BorderStroke(1.dp, forge.emeraldVerified.copy(alpha = 0.6f))
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.ContentCopy,
+                                            contentDescription = "Copy device code",
+                                            tint = forge.emeraldVerified,
+                                            modifier = Modifier.height(13.dp)
+                                        )
+                                        Text(
+                                            text = "Copy Code: $recentDeviceCode",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                            color = forge.emeraldVerified
+                                        )
+                                    }
+                                }
+                            }
+                            copiedFeedback?.let { msg ->
                                 Text(
-                                    text = "Paste",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont)
+                                    text = msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.emeraldVerified
                                 )
                             }
                         }
                     }
                 }
-            }
-        }
-
-        if (recentLink != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    if (linkOpenFailed) "Could not open link" else webUri(recentLink)?.host.orEmpty(),
-                    modifier = Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                OutlinedButton(onClick = {
-                    linkOpenFailed = runCatching { uriHandler.openUri(recentLink) }.isFailure
-                }) { Text("Open in browser") }
             }
         }
 
@@ -902,9 +1217,57 @@ fun NarutamaTerminalView(
                     textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = NarutamaMonoFont),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { submitInput() }),
-                    modifier = Modifier.weight(1f)
+                    trailingIcon = {
+                        IconButton(onClick = triggerPaste) {
+                            Icon(
+                                Icons.Default.ContentPaste,
+                                contentDescription = "Paste into prompt",
+                                tint = forge.mutedText,
+                                modifier = Modifier.height(18.dp)
+                            )
+                        }
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            when (ev.key) {
+                                Key.Enter, Key.NumPadEnter -> {
+                                    submitInput()
+                                    true
+                                }
+                                Key.Escape -> {
+                                    onSendBytes(byteArrayOf(0x1B))
+                                    true
+                                }
+                                Key.Tab -> {
+                                    onSendBytes(byteArrayOf(0x09))
+                                    true
+                                }
+                                Key.DirectionUp -> if (directKeyMode || inputCommand.isEmpty()) {
+                                    onSendBytes("\u001B[A".toByteArray())
+                                    true
+                                } else false
+                                Key.DirectionDown -> if (directKeyMode || inputCommand.isEmpty()) {
+                                    onSendBytes("\u001B[B".toByteArray())
+                                    true
+                                } else false
+                                Key.DirectionLeft -> if (directKeyMode || inputCommand.isEmpty()) {
+                                    onSendBytes("\u001B[D".toByteArray())
+                                    true
+                                } else false
+                                Key.DirectionRight -> if (directKeyMode || inputCommand.isEmpty()) {
+                                    onSendBytes("\u001B[C".toByteArray())
+                                    true
+                                } else false
+                                else -> false
+                            }
+                        }
                 )
-                OutlinedButton(onClick = submitInput) {
+                Button(
+                    onClick = submitInput,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp)
+                ) {
                     Text("Enter")
                 }
             }

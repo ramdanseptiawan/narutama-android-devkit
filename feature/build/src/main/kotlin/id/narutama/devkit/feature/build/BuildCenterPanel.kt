@@ -55,6 +55,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.narutama.devkit.core.common.BuildLogLocation
@@ -62,6 +63,7 @@ import id.narutama.devkit.core.common.BuildLogLocations
 import id.narutama.devkit.core.common.SecretRedactor
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.Artifact
@@ -227,51 +229,37 @@ fun BuildCenterPanel(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (!showLogFilter) ForgeCard(contentPadding = PaddingValues(12.dp)) {
+        if (!showLogFilter) ForgeCard(contentPadding = PaddingValues(10.dp)) {
+            // Row 1: Run Target / Project Title + Job Status + Primary Run/Cancel CTA
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Build · ${buildProjectName ?: activeProject?.displayName ?: "No project"}",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(
-                        text = "-Xmx${maxHeapMiB}m • --max-workers=$workers • --no-daemon • ARM64 AAPT2 Override",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = forge.mutedText
-                    )
-                }
-                activeJob?.let { job ->
-                    val (fg, bg) = when (job.status) {
-                        JobStatus.SUCCEEDED -> forge.emeraldVerified to forge.emeraldBg
-                        JobStatus.FAILED, JobStatus.INTERRUPTED -> forge.coralError to forge.coralBg
-                        JobStatus.RUNNING, JobStatus.QUEUED -> forge.cyanFocus to forge.cyanBg
-                        JobStatus.CANCELLING, JobStatus.CANCELLED -> forge.amberWarning to forge.amberBg
-                    }
-                    StatusPill(label = job.status.name, fgColor = fg, bgColor = bg)
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            if (buildModel != null) {
                 val targets = remember(buildModel) {
-                    buildModel.modules.flatMap { module ->
+                    buildModel?.modules?.flatMap { module ->
                         module.variants.filter { it.debuggable }.map { RunTarget(module.path, it.name) }
-                    }
+                    }.orEmpty()
                 }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(
-                        enabled = activeProject?.trustState == TrustState.TRUSTED_EXECUTION &&
-                            (!isRunning || activeJob.task != BuildTask.SYNC_PROJECT),
-                        onClick = { onRunTask(BuildTask.SYNC_PROJECT, offlineMode) }
-                    ) { Text("Sync Gradle") }
-                    if (!buildModel.stale && targets.isNotEmpty()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    if (buildModel != null && !buildModel.stale && targets.isNotEmpty()) {
                         Box {
-                            OutlinedButton(onClick = { targetsMenuOpen = true }) {
-                                Text(runTarget?.let { "${it.module} · ${it.variant}" } ?: "Select Run target")
+                            Surface(
+                                onClick = { targetsMenuOpen = true },
+                                shape = RoundedCornerShape(7.dp),
+                                color = forge.panelBg,
+                                border = BorderStroke(1.dp, forge.hairlineBorder)
+                            ) {
+                                Text(
+                                    text = runTarget?.let { "${it.module} · ${it.variant} ▾" } ?: "Target ▾",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    maxLines = 1
+                                )
                             }
                             DropdownMenu(expanded = targetsMenuOpen, onDismissRequest = { targetsMenuOpen = false }) {
                                 targets.forEach { target ->
@@ -285,46 +273,102 @@ fun BuildCenterPanel(
                                 }
                             }
                         }
+                    } else {
+                        Text(
+                            text = buildProjectName ?: activeProject?.displayName ?: "Build",
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1
+                        )
+                    }
+                    activeJob?.let { job ->
+                        val (fg, bg) = when (job.status) {
+                            JobStatus.SUCCEEDED -> forge.emeraldVerified to forge.emeraldBg
+                            JobStatus.FAILED, JobStatus.INTERRUPTED -> forge.coralError to forge.coralBg
+                            JobStatus.RUNNING, JobStatus.QUEUED -> forge.cyanFocus to forge.cyanBg
+                            JobStatus.CANCELLING, JobStatus.CANCELLED -> forge.amberWarning to forge.amberBg
+                        }
+                        StatusPill(label = job.status.name, fgColor = fg, bgColor = bg)
                     }
                 }
-                val toolchain = listOfNotNull(
-                    buildModel.gradleVersion?.let { "Gradle $it" },
-                    buildModel.requiredJdk?.let { "JDK $it required" },
-                    buildModel.modules.firstOrNull { it.path == runTarget?.module }?.compileSdk?.let { "SDK $it" }
-                )
-                if (toolchain.isNotEmpty()) Text(toolchain.joinToString(" · "), style = MaterialTheme.typography.labelSmall)
-                buildModel.issues.take(2).forEach { issue ->
-                    Text(issue, style = MaterialTheme.typography.bodySmall, color = forge.amberWarning)
+
+                Spacer(Modifier.width(6.dp))
+                if (isRunning) {
+                    Button(
+                        enabled = activeJob.status != JobStatus.CANCELLING,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = forge.coralError, contentColor = Color.White),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        onClick = { onCancelJob(activeJob.id) }
+                    ) {
+                        Icon(NarutamaIcons.StopSquare, contentDescription = null, modifier = Modifier.size(12.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (activeJob.status == JobStatus.CANCELLING) "Stopping…" else "Cancel", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    Button(
+                        enabled = activeProject != null,
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = forge.emeraldVerified, contentColor = Color(0xFF021D14)),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        onClick = { onRunTask(selectedTask, offlineMode) }
+                    ) {
+                        Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(13.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Run", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
+
+            Spacer(Modifier.height(8.dp))
+            // Row 2: Compact Task Selector + Custom + Generate + Queue
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 listOf(BuildTask.ASSEMBLE_DEBUG, BuildTask.CLEAN, BuildTask.TEST_DEBUG_UNIT_TEST).forEach { task ->
-                    FilterChip(
-                        selected = selectedTask == task,
+                    val active = selectedTask == task
+                    Surface(
                         onClick = { selectedTask = task },
-                        label = { Text(task.gradleTask, style = MaterialTheme.typography.labelMedium) }
+                        shape = RoundedCornerShape(7.dp),
+                        color = if (active) forge.cyanBg else forge.panelBg,
+                        border = BorderStroke(1.dp, if (active) forge.cyanFocus else forge.hairlineBorder)
+                    ) {
+                        Text(
+                            text = if (task == BuildTask.TEST_DEBUG_UNIT_TEST) "test" else task.gradleTask,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (active) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+                Surface(
+                    onClick = { if (activeProject != null) showCustomTaskDialog = true },
+                    shape = RoundedCornerShape(7.dp),
+                    color = forge.panelBg,
+                    border = BorderStroke(1.dp, forge.hairlineBorder)
+                ) {
+                    Text(
+                        text = "Custom…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                     )
                 }
-                OutlinedButton(
-                    enabled = activeProject != null,
-                    onClick = { showCustomTaskDialog = true }
-                ) { Text("Custom Task") }
-                FilterChip(
-                    selected = showLogcat,
-                    onClick = {
-                        showLogcat = !showLogcat
-                        if (showLogcat) onRefreshLogcat()
-                    },
-                    label = { Text("Logcat") }
-                )
                 Box {
-                    OutlinedButton(
-                        enabled = activeProject != null,
-                        onClick = { generateMenuOpen = true }
-                    ) { Text("Generate") }
+                    Surface(
+                        onClick = { if (activeProject != null) generateMenuOpen = true },
+                        shape = RoundedCornerShape(7.dp),
+                        color = forge.panelBg,
+                        border = BorderStroke(1.dp, forge.hairlineBorder)
+                    ) {
+                        Text(
+                            text = "Generate ▾",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
                     DropdownMenu(expanded = generateMenuOpen, onDismissRequest = { generateMenuOpen = false }) {
                         BuildTask.entries.filter { it.isGenerateTask }.forEach { task ->
                             DropdownMenuItem(
@@ -339,14 +383,24 @@ fun BuildCenterPanel(
                 }
                 if (queuedBuilds.isNotEmpty()) {
                     Box {
-                        OutlinedButton(onClick = { queueMenuOpen = true }) {
-                            Text("Queue (${queuedBuilds.size})")
+                        Surface(
+                            onClick = { queueMenuOpen = true },
+                            shape = RoundedCornerShape(7.dp),
+                            color = forge.amberBg,
+                            border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = "Queue (${queuedBuilds.size})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.amberWarning,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                            )
                         }
                         DropdownMenu(expanded = queueMenuOpen, onDismissRequest = { queueMenuOpen = false }) {
                             queuedBuilds.forEach { build ->
                                 DropdownMenuItem(
                                     text = { Text("${build.title} · ${build.projectName}") },
-                                    trailingIcon = { Icon(Icons.Default.Cancel, contentDescription = "Remove from queue") },
+                                    trailingIcon = { Icon(NarutamaIcons.Close, contentDescription = "Remove from queue", modifier = Modifier.size(16.dp)) },
                                     onClick = {
                                         queueMenuOpen = false
                                         onRemoveQueuedBuild(build.id)
@@ -357,42 +411,137 @@ fun BuildCenterPanel(
                     }
                 }
                 if (isRunning) {
-                    OutlinedButton(enabled = activeProject != null, onClick = { onRunTask(selectedTask, offlineMode) }) {
-                        Text("Queue ${selectedTask.gradleTask}")
+                    Surface(
+                        onClick = { if (activeProject != null) onRunTask(selectedTask, offlineMode) },
+                        shape = RoundedCornerShape(7.dp),
+                        color = forge.cyanBg,
+                        border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.5f))
+                    ) {
+                        Text(
+                            text = "+ Queue",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = forge.cyanFocus,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
                     }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
+            // Row 3: Toolchain Summary + Sync + Offline Toggle Pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = offlineMode, onCheckedChange = onToggleOfflineMode)
-                    Spacer(Modifier.width(8.dp))
-                    Text("--offline", style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont))
-                }
-
-                if (isRunning) {
-                    Button(
-                        enabled = activeJob.status != JobStatus.CANCELLING,
-                        colors = ButtonDefaults.buttonColors(containerColor = forge.coralError),
-                        onClick = { onCancelJob(activeJob.id) }
-                    ) {
-                        Icon(Icons.Default.Cancel, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (activeJob.status == JobStatus.CANCELLING) "Stopping Gradle…" else "Cancel Build")
+                val toolchainText = buildList {
+                    add("-Xmx${maxHeapMiB}m")
+                    add("${workers}w")
+                    buildModel?.gradleVersion?.let { add("Gradle $it") }
+                    buildModel?.modules?.firstOrNull { it.path == runTarget?.module }?.compileSdk?.let { add("SDK $it") }
+                }.joinToString(" · ")
+                Text(
+                    text = toolchainText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = forge.mutedText,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (buildModel != null) {
+                        Surface(
+                            onClick = {
+                                if (activeProject?.trustState == TrustState.TRUSTED_EXECUTION &&
+                                    (!isRunning || activeJob.task != BuildTask.SYNC_PROJECT)
+                                ) {
+                                    onRunTask(BuildTask.SYNC_PROJECT, offlineMode)
+                                }
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = forge.cyanBg,
+                            border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "Sync",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.cyanFocus,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
-                } else {
-                    Button(
-                        enabled = activeProject != null,
-                        onClick = { onRunTask(selectedTask, offlineMode) }
+                    Surface(
+                        onClick = { onToggleOfflineMode(!offlineMode) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (offlineMode) forge.amberBg else forge.panelBg,
+                        border = BorderStroke(1.dp, if (offlineMode) forge.amberWarning.copy(alpha = 0.5f) else forge.hairlineBorder)
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Run ${selectedTask.gradleTask}")
+                        Text(
+                            text = if (offlineMode) "Strict Offline" else "Offline-First",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (offlineMode) forge.amberWarning else forge.emeraldVerified,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+            buildModel?.issues?.take(2)?.forEach { issue ->
+                Spacer(Modifier.height(4.dp))
+                Text(issue, style = MaterialTheme.typography.bodySmall, color = forge.amberWarning)
+            }
+        }
+
+        // Segmented Console Mode Switcher: Build Output | Logcat
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = forge.panelBg,
+                border = BorderStroke(1.dp, forge.hairlineBorder),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Row(modifier = Modifier.padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Surface(
+                        onClick = { showLogcat = false },
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (!showLogcat) forge.cyanBg else Color.Transparent
+                    ) {
+                        Text(
+                            text = "Build Output",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (!showLogcat) forge.cyanFocus else forge.mutedText,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            showLogcat = true
+                            onRefreshLogcat()
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (showLogcat) forge.cyanBg else Color.Transparent
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                NarutamaIcons.Logcat,
+                                contentDescription = null,
+                                tint = if (showLogcat) forge.cyanFocus else forge.mutedText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "Logcat",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (showLogcat) forge.cyanFocus else forge.mutedText
+                            )
+                        }
                     }
                 }
             }
@@ -497,15 +646,25 @@ fun BuildCenterPanel(
                         )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (latest.isDirectlyInstallable && latest.signatureVerified) {
-                            Button(onClick = { onInstallArtifactApk(latest) }) {
-                                Icon(Icons.Default.InstallMobile, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
+                            Button(
+                                onClick = { onInstallArtifactApk(latest) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = forge.emeraldVerified,
+                                    contentColor = Color(0xFF021D14)
+                                )
+                            ) {
+                                Icon(NarutamaIcons.InstallApk, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
                                 Text("Install APK")
                             }
                         }
-                        OutlinedButton(onClick = { onExportArtifactSaf(latest) }) {
-                            Icon(Icons.Default.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
+                        OutlinedButton(
+                            onClick = { onExportArtifactSaf(latest) },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(NarutamaIcons.ExportSaf, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(5.dp))
                             Text("Export")
                         }
                         if (recent.size > 1) Box {

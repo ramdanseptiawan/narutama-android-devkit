@@ -44,6 +44,56 @@ OPENAI_AGENT_SCRIPT = Path(__file__).with_name("openai_agent.py")
 MODULE_RE = re.compile(r"^:[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?::[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*$")
 VARIANT_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 TERMINAL_JOB_STATES = {"SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"}
+OFFLINE_MAVEN_INIT_SCRIPT = """
+def localDirs = [
+    System.getenv('NARUTAMA_LOCAL_MAVEN_CACHE'),
+    System.getenv('NARUTAMA_MAVEN_REPO'),
+].findAll { it != null && !it.trim().isEmpty() }
+ .collect { new File(it) }
+ .findAll { it.isDirectory() }
+
+if (!localDirs.isEmpty()) {
+    def prependLocalRepos = { repos ->
+        localDirs.reverseEach { dir ->
+            def repo = repos.maven {
+                url = dir.toURI()
+                metadataSources {
+                    gradleMetadata()
+                    mavenPom()
+                    artifact()
+                }
+            }
+            repos.remove(repo)
+            repos.addFirst(repo)
+        }
+    }
+
+    gradle.settingsEvaluated { settings ->
+        try {
+            prependLocalRepos(settings.pluginManagement.repositories)
+        } catch (Exception ignored) {}
+        try {
+            prependLocalRepos(settings.dependencyResolutionManagement.repositories)
+        } catch (Exception ignored) {}
+    }
+
+    gradle.beforeProject { project ->
+        try {
+            prependLocalRepos(project.buildscript.repositories)
+        } catch (Exception ignored) {}
+    }
+
+    gradle.projectsEvaluated {
+        gradle.rootProject.allprojects { project ->
+            try {
+                if (!project.repositories.isEmpty()) {
+                    prependLocalRepos(project.repositories)
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+}
+"""
 BUILD_MODEL_SCRIPT = """
 import groovy.json.JsonOutput
 
@@ -113,6 +163,21 @@ class ReleaseSigning:
         if not 0 < len(keystore) <= MAX_KEYSTORE_BYTES:
             raise ValueError("Choose a keystore between 1 byte and 512 KB.")
         return cls(keystore, alias, store_password, key_password)
+
+
+def is_offline_cache_miss_line(line: str) -> bool:
+    low = line.lower()
+    return (
+        ("available for offline mode" in low and "cached" in low)
+        or ("no cached version" in low and "offline" in low)
+        or ("no cached resource" in low and "offline" in low)
+        or ("cannot download" in low and "offline" in low)
+        or "could not resolve all files for configuration" in low
+        or "could not resolve all dependencies for configuration" in low
+        or "could not resolve all artifacts for configuration" in low
+        or "was not found in any of the following sources" in low
+        or ("plugin [" in low and "was not found" in low)
+    )
 
 
 def now_ms() -> int:
@@ -410,7 +475,7 @@ class DevKitDaemon:
         self.projects_meta_file = self.state_dir / "projects_index.json"
         self.tokens_file = self.state_dir / "pairing" / "tokens.json"
 
-        for sub in ["bin", "state/pairing", "state/jobs", "state/build-models", "sdk", "tools", "cache/gradle", "projects"]:
+        for sub in ["bin", "state/pairing", "state/jobs", "state/build-models", "sdk", "tools", "cache/gradle", "cache/maven", "projects"]:
             (home_dir / sub).mkdir(parents=True, exist_ok=True)
         os.chmod(home_dir, 0o700)
         self.artifact_cache = tempfile.TemporaryDirectory(prefix="artifacts-", dir=self.state_dir)
@@ -805,6 +870,43 @@ class DevKitDaemon:
             raise
         return project
 
+    def clear_caches(self) -> dict:
+        if self.active_build_job_id is not None:
+            raise RuntimeError("BUSY_BUILD_LOCK")
+        targets = [
+            ("gradle", self.home_dir / "cache" / "gradle"),
+            ("maven", self.home_dir / "cache" / "maven"),
+            ("build-models", self.state_dir / "build-models"),
+        ]
+        total_bytes = 0
+        cleared_targets: list[str] = []
+        for label, directory in targets:
+            if not directory.is_dir():
+                directory.mkdir(parents=True, exist_ok=True)
+                continue
+            dir_bytes = 0
+            for item in directory.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    try:
+                        dir_bytes += item.stat().st_size
+                    except OSError:
+                        pass
+            for child in list(directory.iterdir()):
+                try:
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            total_bytes += dir_bytes
+            cleared_targets.append(label)
+        return {
+            "clearedBytes": total_bytes,
+            "clearedMiB": round(total_bytes / (1024 * 1024), 1),
+            "clearedTargets": cleared_targets,
+        }
+
     def build_doctor_report(self) -> dict:
         now = now_ms()
         arch_ok, arch_out = probe_cmd(["uname", "-m"])
@@ -831,6 +933,17 @@ class DevKitDaemon:
             if re.fullmatch(r"android-\d+(\.\d+)?", platform.name) and (platform / "android.jar").is_file()
         ]
         sdk_platforms.sort(key=lambda version: tuple(map(int, version.split("."))), reverse=True)
+
+        maven_repo = Path(os.environ.get("NARUTAMA_MAVEN_REPO") or "")
+        local_maven_cache = self.home_dir / "cache" / "maven"
+        gradle_cache_dir = self.home_dir / "cache" / "gradle"
+        bundled_maven_artifacts = sum(
+            1 for _ in maven_repo.rglob("*") if _.is_file() and _.suffix in (".pom", ".jar", ".aar")
+        ) if maven_repo.is_dir() else 0
+        cached_wrappers = sum(
+            1 for _ in (gradle_cache_dir / "wrapper" / "dists").glob("*/*/*.zip.ok")
+        ) if (gradle_cache_dir / "wrapper" / "dists").is_dir() else 0
+        offline_ready = bundled_maven_artifacts > 0 or (gradle_cache_dir / "caches" / "modules-2").is_dir() or local_maven_cache.is_dir()
 
         checks = [
             {
@@ -893,6 +1006,19 @@ class DevKitDaemon:
                 "detectedVersion": gradle_out or "wrapper-on-demand",
                 "sanitizedMessage": "System Gradle installed." if gradle_ok else "Uses project ./gradlew or `pkg install gradle`.",
                 "remediation": None,
+                "checkedAtEpochMs": now,
+            },
+            {
+                "id": "offline-cache",
+                "componentName": "Offline-First Maven & Gradle Cache",
+                "commandProbed": str(maven_repo if maven_repo.is_dir() else gradle_cache_dir),
+                "status": "HEALTHY" if offline_ready else "WARNING",
+                "detectedVersion": f"{bundled_maven_artifacts} bundled · {cached_wrappers} wrapper(s)",
+                "sanitizedMessage": (
+                    f"Offline-First active ({bundled_maven_artifacts} bundled Maven artifacts, {cached_wrappers} cached Gradle wrapper(s)). "
+                    "Missing libraries auto-download once and are cached for offline builds."
+                ),
+                "remediation": None if offline_ready else "Run one online Gradle Sync to populate the local dependency cache.",
                 "checkedAtEpochMs": now,
             },
         ]
@@ -1151,14 +1277,26 @@ class DevKitDaemon:
         loop.add_reader(master_fd, on_pty_readable)
         return sess
 
-    def _gradle_prefix(self, project: Path | None = None) -> list[str]:
+    def _gradle_prefix(self, project: Path | None = None, prefer_bundled: bool = False) -> list[str]:
         if self.embedded:
-            wrapper_jar = project / "gradle/wrapper/gradle-wrapper.jar" if project is not None else None
+            wrapper_jar = project / "gradle/wrapper/gradle-wrapper.jar" if (project is not None and not prefer_bundled) else None
             if wrapper_jar is not None and wrapper_jar.is_file():
                 return ["java", "-classpath", str(wrapper_jar), "org.gradle.wrapper.GradleWrapperMain"]
             return ["java", "-cp", os.environ["NARUTAMA_GRADLE_LAUNCHER"], "org.gradle.launcher.GradleMain"]
         wrapper = project / "gradlew" if project is not None else None
         return [str(wrapper) if wrapper is not None and wrapper.exists() else "gradle"]
+
+    def _wrapper_cache_state(self, root: Path, gradle_home: Path) -> tuple[bool, bool]:
+        """Returns (uses_remote_wrapper, is_cached)."""
+        if not (root / "gradle/wrapper/gradle-wrapper.jar").is_file():
+            return False, True
+        wrapper_file = root / "gradle/wrapper/gradle-wrapper.properties"
+        distribution = gradle_property(wrapper_file, "distributionUrl")
+        url = urllib.parse.urlparse(distribution or "")
+        if url.scheme not in ("http", "https"):
+            return False, True
+        cached = any((gradle_home / "wrapper/dists" / Path(url.path).stem).glob("*/*.zip.ok"))
+        return True, cached
 
     def bundled_build_jdks(self) -> dict[int, Path]:
         if not self.embedded:
@@ -1274,6 +1412,7 @@ class DevKitDaemon:
         max_heap = int(opts.get("maxHeapMiB", 2048))
         workers = int(opts.get("workers", 2))
         offline = bool(opts.get("offline", False))
+        offline_first = (not offline) and bool(opts.get("offlineFirst", True))
 
         root = self._resolve_safe_path(project_id, "")
         if missing := missing_local_modules(root):
@@ -1299,9 +1438,40 @@ class DevKitDaemon:
             if not build_directory.is_relative_to(root):
                 raise ValueError("The module build directory must be inside the workspace to collect APKs.")
         gradle_home = self.home_dir / "cache" / "gradle"
+        local_maven_cache = self.home_dir / "cache" / "maven"
+        local_maven_cache.mkdir(parents=True, exist_ok=True)
         aapt2_bin = os.environ.get("NARUTAMA_AAPT2") or shutil.which("aapt2") or "/data/data/com.termux/files/usr/bin/aapt2"
-        gradle_prefix = self._gradle_prefix(root)
+        uses_remote_wrapper, wrapper_cached = self._wrapper_cache_state(root, gradle_home)
+        prefer_bundled_gradle = False
+        offline_notices: list[str] = []
+        auto_warm_on_cache_miss = False
+        run_offline_pass = False
+
+        if offline:
+            if uses_remote_wrapper and not wrapper_cached:
+                if self.embedded and os.environ.get("NARUTAMA_GRADLE_LAUNCHER"):
+                    prefer_bundled_gradle = True
+                    offline_notices.append(
+                        "[Strict Offline] Project Gradle wrapper is not cached; falling back to bundled Gradle runtime."
+                    )
+                else:
+                    raise ValueError("The project Gradle wrapper is not cached. Run Gradle Sync online first.")
+            run_offline_pass = True
+        elif offline_first:
+            if uses_remote_wrapper and not wrapper_cached:
+                offline_notices.append(
+                    "[Offline-First] Project Gradle wrapper is not cached yet. Downloading wrapper & dependencies online to warm local cache..."
+                )
+                run_offline_pass = False
+                auto_warm_on_cache_miss = False
+            else:
+                run_offline_pass = True
+                auto_warm_on_cache_miss = True
+
+        gradle_prefix = self._gradle_prefix(root, prefer_bundled=prefer_bundled_gradle)
         build_env = os.environ.copy()
+        build_env["NARUTAMA_LOCAL_MAVEN_CACHE"] = str(local_maven_cache)
+        build_env["NARUTAMA_JVM_XMX"] = f"{max_heap}m"
         selected = None
         if self.embedded:
             criteria = gradle_property(root / "gradle/gradle-daemon-jvm.properties", "toolchainVersion")
@@ -1327,18 +1497,14 @@ class DevKitDaemon:
         else:
             task_path = f"{module.rstrip(':')}:{gradle_task}"
         daemon_flag = "--daemon" if opts.get("useGradleDaemon") is True and not opts.get("lowResourceProfile") else "--no-daemon"
+        effective_prefix = list(gradle_prefix)
+        if self.embedded and daemon_flag == "--no-daemon" and effective_prefix:
+            effective_prefix.insert(1, f"-Xmx{max_heap}m")
         argv = [
-            *gradle_prefix, task_path, daemon_flag, "--console=plain",
+            *effective_prefix, task_path, daemon_flag, "--console=plain",
             f"--max-workers={workers}", f"-Dorg.gradle.jvmargs={gradle_jvm_args(root, gradle_home, max_heap)}",
         ]
-        if offline:
-            wrapper_file = root / "gradle/wrapper/gradle-wrapper.properties"
-            if (root / "gradle/wrapper/gradle-wrapper.jar").is_file():
-                distribution = gradle_property(wrapper_file, "distributionUrl")
-                url = urllib.parse.urlparse(distribution or "")
-                if url.scheme in ("http", "https"):
-                    if not any((gradle_home / "wrapper/dists" / Path(url.path).stem).glob("*/*.zip.ok")):
-                        raise ValueError("The project Gradle wrapper is not cached. Run Gradle Sync online first.")
+        if run_offline_pass:
             argv.extend(("--offline", "-Pandroid.builder.sdkDownload=false"))
         if task_enum == "SYNC_PROJECT":
             argv.extend(("--no-configuration-cache", "--no-configure-on-demand"))
@@ -1350,6 +1516,9 @@ class DevKitDaemon:
             if sqlite.is_file() and init.is_file():
                 build_env["NARUTAMA_SQLITE_NATIVE_336"] = str(sqlite)
                 argv.extend(("--init-script", str(init)))
+            offline_maven_init = support / "offline-maven.gradle"
+            if offline_maven_init.is_file():
+                argv.extend(("--init-script", str(offline_maven_init)))
         if self.embedded and opts.get("jdkMajor") is not None:
             argv.append(f"-Dorg.gradle.java.home={build_env['JAVA_HOME']}")
         if self.embedded and selected is not None:
@@ -1389,7 +1558,13 @@ class DevKitDaemon:
         self._persist_job(job_id)
         self.active_build_job_id = job_id
 
-        asyncio.create_task(self._run_build_task(job_id, root, module, argv, gradle_bin, signing, build_env, build_directory))
+        asyncio.create_task(
+            self._run_build_task(
+                job_id, root, module, argv, gradle_bin, signing, build_env, build_directory,
+                auto_warm_on_cache_miss=auto_warm_on_cache_miss,
+                offline_notices=offline_notices,
+            )
+        )
         return job_id
 
     def _emit_job_event(self, job_id: str, ev_type: str, stream: str, message: str,
@@ -1535,8 +1710,9 @@ class DevKitDaemon:
         return collected
 
     async def _run_build_task(self, job_id: str, root: Path, module: str, argv: list[str], gradle_bin: str,
-                              signing: ReleaseSigning | None, env: dict[str, str], build_directory: Path | None):
-        init_script = None
+                              signing: ReleaseSigning | None, env: dict[str, str], build_directory: Path | None,
+                              auto_warm_on_cache_miss: bool = False, offline_notices: list[str] | None = None):
+        temp_files: list[Path] = []
         model_output = None
         proc = None
         job = self.jobs[job_id]
@@ -1550,6 +1726,8 @@ class DevKitDaemon:
                 f"Executing: {' '.join(argv)}",
                 status="RUNNING",
             )
+            for notice in (offline_notices or ()):
+                self._emit_job_event(job_id, "LOG", "system", notice)
             if not gradle_bin:
                 self._emit_job_event(
                     job_id, "LOG", "stderr",
@@ -1576,16 +1754,27 @@ class DevKitDaemon:
             if sdk_dir.exists():
                 env.setdefault("ANDROID_HOME", str(sdk_dir))
 
+            has_offline_maven_arg = any("offline-maven.gradle" in arg for arg in argv)
+            if not has_offline_maven_arg and (
+                Path(env.get("NARUTAMA_MAVEN_REPO") or "").is_dir()
+                or Path(env.get("NARUTAMA_LOCAL_MAVEN_CACHE") or "").is_dir()
+            ):
+                maven_init = self.state_dir / f"{job_id}-offline-maven.gradle"
+                maven_init.write_text(OFFLINE_MAVEN_INIT_SCRIPT, "utf-8")
+                temp_files.append(maven_init)
+                argv += ["--init-script", str(maven_init)]
+
             if job["task"] == "SYNC_PROJECT":
                 model_output = self.state_dir / f"{job_id}-model.json"
-                init_script = self.state_dir / f"{job_id}-model.gradle"
-                init_script.write_text(BUILD_MODEL_SCRIPT, "utf-8")
+                model_init = self.state_dir / f"{job_id}-model.gradle"
+                model_init.write_text(BUILD_MODEL_SCRIPT, "utf-8")
+                temp_files.extend((model_output, model_init))
                 env["NARUTAMA_BUILD_MODEL_OUTPUT"] = str(model_output)
-                argv += ["--init-script", str(init_script)]
+                argv += ["--init-script", str(model_init)]
 
             if self.jobs[job_id]["task"].startswith("GENERATE_UNSIGNED_") or signing is not None:
-                init_script = self.state_dir / f"{job_id}-unsigned.gradle"
-                init_script.write_text(
+                unsigned_init = self.state_dir / f"{job_id}-unsigned.gradle"
+                unsigned_init.write_text(
                     "gradle.beforeProject { p ->\n"
                     f"    if (p.path == '{module}') {{\n"
                     "        p.pluginManager.withPlugin('com.android.application') {\n"
@@ -1598,42 +1787,76 @@ class DevKitDaemon:
                     "}\n",
                     "utf-8",
                 )
-                argv += ["--init-script", str(init_script)]
+                temp_files.append(unsigned_init)
+                argv += ["--init-script", str(unsigned_init)]
 
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=str(root),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
-            self.job_procs[job_id] = proc
-            job["processIdentity"] = process_identity(proc.pid)
-            self._persist_job(job_id)
-            if job["status"] == "CANCELLING":
-                self.job_stops[job_id] = asyncio.create_task(stop_build_group(proc.pid))
+            async def run_gradle_once(run_argv: list[str]) -> tuple[int, bool]:
+                nonlocal proc
+                cache_miss = False
+                proc = await asyncio.create_subprocess_exec(
+                    *run_argv,
+                    cwd=str(root),
+                    env=env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+                self.job_procs[job_id] = proc
+                job["processIdentity"] = process_identity(proc.pid)
+                self._persist_job(job_id)
+                if job["status"] == "CANCELLING":
+                    self.job_stops[job_id] = asyncio.create_task(stop_build_group(proc.pid))
 
-            async def pump(reader: asyncio.StreamReader, stream_name: str):
-                nonlocal offline_cache_miss
-                while True:
-                    try:
-                        line = await reader.readuntil(b"\n")
-                    except asyncio.LimitOverrunError as exc:
-                        line = await reader.readexactly(exc.consumed)
-                    except asyncio.IncompleteReadError as exc:
-                        line = exc.partial
-                    if line:
-                        txt = line.decode("utf-8", errors="replace").rstrip("\r\n")
-                        if "--offline" in argv and "available for offline mode" in txt.lower() and "no cached" in txt.lower():
-                            offline_cache_miss = True
-                        self._emit_job_event(job_id, "LOG", stream_name, txt)
-                    if reader.at_eof():
-                        break
+                is_offline_run = "--offline" in run_argv
 
-            await asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"))
-            rc = await proc.wait()
-            self.job_procs.pop(job_id, None)
+                async def pump(reader: asyncio.StreamReader, stream_name: str):
+                    nonlocal cache_miss
+                    while True:
+                        try:
+                            line = await reader.readuntil(b"\n")
+                        except asyncio.LimitOverrunError as exc:
+                            line = await reader.readexactly(exc.consumed)
+                        except asyncio.IncompleteReadError as exc:
+                            line = exc.partial
+                        if line:
+                            txt = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                            if is_offline_run and is_offline_cache_miss_line(txt):
+                                cache_miss = True
+                            self._emit_job_event(job_id, "LOG", stream_name, txt)
+                        if reader.at_eof():
+                            break
+
+                await asyncio.gather(pump(proc.stdout, "stdout"), pump(proc.stderr, "stderr"))
+                exit_code = await proc.wait()
+                self.job_procs.pop(job_id, None)
+                proc = None
+                return exit_code, cache_miss
+
+            rc, offline_cache_miss = await run_gradle_once(argv)
+
+            if (
+                rc != 0
+                and offline_cache_miss
+                and auto_warm_on_cache_miss
+                and job["status"] != "CANCELLING"
+                and "--offline" in argv
+            ):
+                self._emit_job_event(
+                    job_id, "LOG", "system",
+                    "[Offline-First] Missing dependencies in local cache — fetching only new libraries online to warm cache for future offline builds...",
+                )
+                online_argv = [
+                    arg for arg in argv
+                    if arg not in ("--offline", "-Pandroid.builder.sdkDownload=false")
+                ]
+                job["commandArgv"] = online_argv
+                rc, _ = await run_gradle_once(online_argv)
+                offline_cache_miss = False
+                if rc == 0:
+                    self._emit_job_event(
+                        job_id, "LOG", "system",
+                        "[Offline-First] Dependencies cached locally. Future builds of this project can run offline.",
+                    )
 
             if job["status"] == "CANCELLING":
                 return
@@ -1698,9 +1921,8 @@ class DevKitDaemon:
                     if queue.full():
                         queue.get_nowait()
                     queue.put_nowait(None)
-                for temporary in (init_script, model_output):
-                    if temporary:
-                        temporary.unlink(missing_ok=True)
+                for temporary in temp_files:
+                    temporary.unlink(missing_ok=True)
 
 
 async def send_http_json(writer: asyncio.StreamWriter, status: int, payload: object, extra_headers: dict | None = None):
@@ -1939,6 +2161,17 @@ async def handle_client(daemon: DevKitDaemon, reader: asyncio.StreamReader, writ
 
         if method == "POST" and path == "/v1/doctor":
             await send_http_json(writer, 200, daemon.build_doctor_report())
+            return
+
+        if method == "POST" and path == "/v1/cache/clear":
+            try:
+                result = await asyncio.to_thread(daemon.clear_caches)
+                await send_http_json(writer, 200, result)
+            except RuntimeError as exc:
+                if str(exc) == "BUSY_BUILD_LOCK":
+                    await send_http_json(writer, 409, {"error": "BUSY_BUILD_LOCK", "message": "Stop the active Gradle build before clearing caches."})
+                else:
+                    await send_http_json(writer, 500, {"error": "CACHE_CLEAR_FAILED", "message": str(exc)})
             return
 
         if method == "GET" and path == "/v1/tools/profiles" and daemon.embedded:

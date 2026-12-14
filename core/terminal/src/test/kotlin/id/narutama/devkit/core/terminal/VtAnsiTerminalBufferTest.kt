@@ -87,6 +87,41 @@ class VtAnsiTerminalBufferTest {
         assertFalse(buf.plainTextTranscript().contains(url))
     }
 
+    @Test
+    fun decckmTranslatesArrowKeysBetweenCsiAndSs3() {
+        val buf = VtAnsiTerminalBuffer(cols = 80, rows = 24)
+        assertFalse(buf.applicationCursorKeys)
+        assertEquals("\u001B[A", buf.translateOutboundBytes("\u001B[A".toByteArray()).decodeToString())
+
+        // Compound private mode enabling both DECCKM (?1) and alternate screen (?1049)
+        buf.feedBytes("\u001B[?1;1049h".toByteArray())
+        assertTrue(buf.applicationCursorKeys)
+        assertTrue(buf.inAlternateScreen)
+        assertEquals("\u001BOA", buf.translateOutboundBytes("\u001B[A".toByteArray()).decodeToString())
+        assertEquals("\u001BOB", buf.translateOutboundBytes("\u001B[B".toByteArray()).decodeToString())
+        assertEquals("\u001BOC", buf.translateOutboundBytes("\u001B[C".toByteArray()).decodeToString())
+        assertEquals("\u001BOD", buf.translateOutboundBytes("\u001B[D".toByteArray()).decodeToString())
+
+        // Disable DECCKM
+        buf.feedBytes("\u001B[?1l".toByteArray())
+        assertFalse(buf.applicationCursorKeys)
+        assertEquals("\u001B[A", buf.translateOutboundBytes("\u001B[A".toByteArray()).decodeToString())
+    }
+
+    @Test
+    fun csiCursorEditAndScrollRegionWorkForTuiMenus() {
+        val buf = VtAnsiTerminalBuffer(cols = 40, rows = 8)
+        // Line editing: write "abcd", move left 2, delete 1 char (CSI P) -> "abd"
+        buf.feedBytes("abcd\u001B[2D\u001B[1P".toByteArray())
+        assertTrue(buf.plainTextTranscript().startsWith("abd"))
+
+        // CSI E (next line) and CSI F (prev line)
+        buf.feedBytes("\u001B[1EXYZ\u001B[1F123".toByteArray())
+        val lines = buf.plainTextTranscript().lines()
+        assertEquals("123", lines[0].replace("▋", "").trimEnd())
+        assertEquals("XYZ", lines[1].replace("▋", "").trimEnd())
+    }
+
     private fun VtAnsiTerminalBuffer.linkUrls(): List<String> =
         snapshotAnnotatedLines().flatMap { line ->
             line.getLinkAnnotations(0, line.length).map { (it.item as LinkAnnotation.Url).url }

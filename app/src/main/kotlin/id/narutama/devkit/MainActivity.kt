@@ -15,33 +15,41 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.FolderCopy
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
@@ -51,7 +59,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteScaffold
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -190,11 +201,11 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun TopLevelDestination.icon(): ImageVector = when (this) {
-    TopLevelDestination.PROJECTS -> Icons.Default.FolderCopy
-    TopLevelDestination.WORKSPACE -> Icons.Default.Code
-    TopLevelDestination.AGENTS -> Icons.Default.SmartToy
-    TopLevelDestination.ENVIRONMENT -> Icons.Default.Memory
-    TopLevelDestination.SETTINGS -> Icons.Default.Settings
+    TopLevelDestination.PROJECTS -> NarutamaIcons.Projects
+    TopLevelDestination.WORKSPACE -> NarutamaIcons.IdeCode
+    TopLevelDestination.AGENTS -> NarutamaIcons.AiAgents
+    TopLevelDestination.ENVIRONMENT -> NarutamaIcons.Environment
+    TopLevelDestination.SETTINGS -> NarutamaIcons.Settings
 }
 
 private data class SigningTarget(val task: BuildTask, val offline: Boolean, val project: Project)
@@ -337,38 +348,183 @@ fun NarutamaAdaptiveAppShell(
         return
     }
 
-    // Material 3 Adaptive NavigationSuiteScaffold: Bottom NavigationBar on Phones,
-    // Left NavigationRail on Tablets / Foldables / Samsung DeX (adaptive & edge-to-edge skills)
-    NavigationSuiteScaffold(
-        navigationSuiteItems = {
-            TopLevelDestination.entries.forEach { dest ->
-                item(
-                    selected = uiState.currentDestination == dest,
-                    onClick = { vm.navigateTo(dest) },
-                    icon = { Icon(dest.icon(), contentDescription = dest.title) },
-                    label = { Text(dest.title) }
-                )
-            }
-        }
+    // Obsidian Forge v2 Adaptive Shell:
+    // - Tablet / Foldable / Samsung DeX (>= 720.dp): Sleek 60.dp Left Activity Rail (Settings pinned bottom)
+    // - Phone (< 720.dp): Custom bottom nav bar, hidden inside active IDE Workspace so the IDE Workbench Dock
+    //   reclaims +96.dp vertical code/terminal real estate.
+    val forge = LocalForgeColors.current
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(forge.canvasBg)
     ) {
+        val isWideScreen = maxWidth >= 720.dp
+        val hidePhoneBottomNav = !isWideScreen &&
+            uiState.currentDestination == TopLevelDestination.WORKSPACE &&
+            uiState.activeProject != null
+
         val layoutDir = LocalLayoutDirection.current
         val sysBarPadding = WindowInsets.safeDrawing.asPaddingValues()
         val listContentPadding = PaddingValues(
-            start = 16.dp + sysBarPadding.calculateStartPadding(layoutDir),
+            start = 16.dp + if (isWideScreen) 0.dp else sysBarPadding.calculateStartPadding(layoutDir),
             top = 16.dp + sysBarPadding.calculateTopPadding(),
             end = 16.dp + sysBarPadding.calculateEndPadding(layoutDir),
-            bottom = 20.dp + sysBarPadding.calculateBottomPadding()
+            bottom = 20.dp + if (isWideScreen) sysBarPadding.calculateBottomPadding() else 12.dp
         )
 
-        Scaffold(
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(snackbarHostState) }
-        ) { scaffoldPad ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(scaffoldPad)
-            ) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (isWideScreen) {
+                Surface(
+                    color = forge.panelBg,
+                    modifier = Modifier
+                        .width(64.dp)
+                        .fillMaxHeight()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(vertical = 12.dp, horizontal = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                TopLevelDestination.PROJECTS,
+                                TopLevelDestination.WORKSPACE,
+                                TopLevelDestination.AGENTS,
+                                TopLevelDestination.ENVIRONMENT
+                            ).forEach { dest ->
+                                val selected = uiState.currentDestination == dest
+                                Surface(
+                                    onClick = { vm.navigateTo(dest) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (selected) forge.cyanBg else Color.Transparent,
+                                    border = if (selected) BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.45f)) else null,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = dest.icon(),
+                                            contentDescription = dest.title,
+                                            tint = if (selected) forge.cyanFocus else forge.mutedText,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = dest.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) forge.cyanFocus else forge.mutedText,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        val settingsSelected = uiState.currentDestination == TopLevelDestination.SETTINGS
+                        Surface(
+                            onClick = { vm.navigateTo(TopLevelDestination.SETTINGS) },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (settingsSelected) forge.cyanBg else forge.elevatedCardBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (settingsSelected) forge.cyanFocus.copy(alpha = 0.45f) else forge.hairlineBorder
+                            ),
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = TopLevelDestination.SETTINGS.icon(),
+                                    contentDescription = TopLevelDestination.SETTINGS.title,
+                                    tint = if (settingsSelected) forge.cyanFocus else forge.mutedText,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .width(1.dp)
+                        .fillMaxHeight()
+                        .background(forge.hairlineBorder)
+                )
+            }
+
+            Scaffold(
+                modifier = Modifier.weight(1f).fillMaxHeight(),
+                containerColor = forge.canvasBg,
+                contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    if (!isWideScreen && !hidePhoneBottomNav) {
+                        Surface(
+                            color = forge.panelBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TopLevelDestination.entries.forEach { dest ->
+                                    val selected = uiState.currentDestination == dest
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { vm.navigateTo(dest) }
+                                            .padding(vertical = 4.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(999.dp))
+                                                .background(if (selected) forge.cyanBg else Color.Transparent)
+                                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = dest.icon(),
+                                                contentDescription = dest.title,
+                                                tint = if (selected) forge.cyanFocus else forge.mutedText,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = dest.title,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) forge.cyanFocus else forge.mutedText,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            ) { scaffoldPad ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(scaffoldPad)
+                ) {
                 when (uiState.currentDestination) {
                     TopLevelDestination.PROJECTS -> ProjectsScreen(
                         projects = uiState.projects,
@@ -407,6 +563,8 @@ fun NarutamaAdaptiveAppShell(
 
                     TopLevelDestination.WORKSPACE -> AdaptiveIdeWorkspaceScreen(
                         project = uiState.activeProject,
+                        telemetry = uiState.telemetry,
+                        runtimeMode = uiState.activeRuntimeMode,
                         allFilesFlat = uiState.workspaceFilesFlat,
                         openTabs = uiState.openEditorTabs,
                         activeTabPath = uiState.activeEditorTabPath,
@@ -545,10 +703,12 @@ fun NarutamaAdaptiveAppShell(
                         onSetBuildOffline = vm::setBuildOffline,
                         onSetUseGradleDaemon = vm::setUseGradleDaemon,
                         onSetLocalAnalyticsOptIn = vm::setLocalAnalytics,
-                        onExportDiagnostics = { exportDiagnosticsLauncher.launch("narutama-diagnostics.txt") }
+                        onExportDiagnostics = { exportDiagnosticsLauncher.launch("narutama-diagnostics.txt") },
+                        onClearAllCaches = vm::clearAllCaches
                     )
                 }
             }
+        }
         }
     }
 }

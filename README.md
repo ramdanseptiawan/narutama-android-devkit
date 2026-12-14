@@ -1,10 +1,10 @@
 # Narutama Android DevKit — v1.0
 
-> **AI-Powered Android Development, on Android (ARM64 · No Root · Local-First)**
+> **AI-Powered Android Development, on Android (ARM64 · No Root · Offline-First · Pure Kotlin In-Process Runtime)**
 
-Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that enables developers to create, clone, edit, build, inspect Git diffs, and run real multi-provider AI coding CLIs (`agy` Google Antigravity, `codex`, `claude`, `opencode`, and POSIX `bash`) directly on unrooted Android ARM64 devices—from phone portrait mode up to full multi-pane Samsung DeX and tablets.
+Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that enables developers to create, clone, edit, build, inspect Git diffs, and run real multi-provider AI coding CLIs (`agy` Google Antigravity, `codex`, `claude`, `opencode`, in-process `api-agent`, and POSIX `bash`) directly on unrooted Android ARM64 devices—from phone portrait mode up to full multi-pane Samsung DeX and tablets.
 
-The app opens **Projects**. Import an Android project folder, clone a Git repository, or create a new project from a template. The APK starts its bundled Python bridge automatically over pinned loopback TLS.
+The app opens **Projects**. Import an Android project folder, clone a Git repository, or create a new project from a template. The APK runs a **pure Kotlin in-process standalone runtime** (`StandaloneRuntimeBackend`) with a 16 KB-aligned JNI POSIX PTY helper (`libnarutama_pty.so`)—zero Python bridge cold-start or loopback HTTP/TLS overhead.
 
 ---
 
@@ -16,14 +16,16 @@ The app opens **Projects**. Import an Android project folder, clone a Git reposi
    - **Three High-Contrast Developer Themes**: *Obsidian Forge (Dark IDE)*, *Daylight Studio (Light)*, and *AMOLED Midnight (True Black)*.
 
 2. **Clean-Room Embedded VT100/ANSI PTY Terminal (`:core:terminal`)**
-   - Independently implemented Apache-2.0 VT100/ANSI emulator (zero GPLv3 bundling conflict) supporting 16/256/TrueColor SGR, cursor positioning, `?1049h` alternate screen buffer for full-screen TUIs, stateful streaming UTF-8 chunk decoding, dynamic `TIOCSWINSZ` resize propagation, multiline paste confirmation, and **OSC 52 clipboard injection blocking**.
-   - Tactile mobile **Developer Accessory Bar** (`CTRL` latch, `ESC`, `TAB`, `^C`, `^D`, arrows, `/`, `-`, `Paste`).
+   - Independently implemented Apache-2.0 VT100/ANSI emulator (zero GPLv3 bundling conflict) supporting 16/256/TrueColor SGR, full TUI cursor & scroll region sequences (`DECSTBM`, `DECCKM` `?1h`/`?1l` Application Cursor Keys, `?1049h` alternate screen, `CSI E/F/d/P/@/X/L/M/S/T`, `ESC 7/8/M`), stateful streaming UTF-8 decoding, dynamic `TIOCSWINSZ` resize propagation, selectable output (`SelectionContainer`), multiline paste confirmation (`Paste` / `Paste & Enter`), and **OSC 52 clipboard injection blocking**.
+   - AI-Agent-ready **Developer Accessory Bar & Login Helper**: front-loaded `↵ Enter`, `Paste`, `Copy`, `CTRL`, `↑ ↓ ← →` arrows, hardware keyboard arrow/Enter support, plus automatic clickable **Login URL** (`Open` / `Copy URL`) and 1-tap **Device Auth Code** (`Copy Code: XXXX-XXXX`) banner for `agy`, `codex`, and `claude`.
 
 3. **Syntax-Highlighted Code Editor with 412 Conflict Protection (`:core:editor`)**
    - Supports **Kotlin, Java, XML, Gradle (`.kts`/`.gradle`/`.toml`), JSON, Markdown, and Shell** with synchronized line-number gutter, 80-step Undo/Redo history, Find & Replace, mobile symbol strip, 512 KiB bounded crash-recovery drafts, and conditional `If-Match` revision writes (`HTTP 412` external edit banner when an AI CLI modifies an open file).
 
-4. **Managed ARM64 Gradle Build Engine & 12-Category Diagnostic Classifier (`:feature:build`)**
-   - The bundled project profile uses JDK 17, Gradle 9.1, AGP 9.0.1, and Android SDK 36, with an ARM64 AAPT2 override.
+4. **Offline-First ARM64 Gradle Build Engine & 12-Category Diagnostic Classifier (`:feature:build`)**
+   - **Offline-First with Auto-Warm Cache (Default):** Runs Gradle `--offline` first using the bundled offline Maven repository (`NARUTAMA_MAVEN_REPO`) and persistent local Maven/Gradle caches injected globally via `offline-maven.gradle` for all projects (templates, Git clones, and folder imports). When a new project or newly added dependency misses the local cache, Narutama automatically fetches only the missing libraries online and caches them so all subsequent builds succeed offline.
+   - **Strict Offline Mode & Cache Management:** Toggle **Strict Offline** in the build console or Settings (with automatic fallback to the bundled Gradle runtime when a project wrapper is uncached), and use **Settings → Storage & Build Caches → Clear All Build Caches** to safely reclaim Gradle, Maven, temp build, and stale toolchain storage without touching projects or Git repos.
+   - The bundled project profile uses JDK 17 (plus optional multi-JDK), Gradle 9.1, AGP 9.0.1, Android SDK 36, ARM64 AAPT2 override, dynamic `-Xmx` heap support in `jvm-launcher.c`, and KSP + JavaCompile ARM64 SQLite JDBC patching (`android-sqlite.gradle`).
    - Classifies build failures (`AAPT2_ABI`, `AAPT2_LINK`, `JDK_MISMATCH`, `SDK_MISSING`, `OUT_OF_MEMORY`, `STORAGE_FULL`, `DEPENDENCY_NETWORK`, `GRADLE_NATIVE`, `MANIFEST_MERGE`, `SIGNING`, `KOTLIN_COMPILE`, `UNKNOWN`) and supports **consented, secret-redacted AI error forwarding** capped at 2 iterations (`AI-10`).
    - SHA-256 verified APK staging & explicit Android Package Installer handoff via narrowly scoped `FileProvider`.
 
@@ -41,7 +43,7 @@ The app opens **Projects**. Import an Android project folder, clone a Git reposi
 │   ├── database/                # SQLite WAL 10-table metadata store & startup job reconciliation
 │   ├── preferences/             # DataStore preferences (themes, resource budget, zero-telemetry default)
 │   ├── runtime-api/             # RuntimeBackend & duplex TerminalConnection interfaces
-│   ├── runtime-termux/          # Embedded bridge client and device telemetry
+│   ├── runtime-termux/          # In-process Kotlin StandaloneRuntimeBackend, JNI C PTY, OpenAI agent & telemetry
 │   ├── filesystem/              # Sanitized SAF ZIP export & SHA-256 verified APK installer handoff
 │   ├── editor/                  # Multi-language syntax highlighter & conflict-aware Compose editor
 │   ├── terminal/                # Clean-room VT100/ANSI buffer & accessory bar renderer
@@ -95,7 +97,7 @@ Set `$ndkClang` to the Android NDK's `clang.exe`. The bundle uses [Antigravity C
 
 To sign in, run `agy login --no-browser` or `codex login --device-auth` in the project shell, or launch `claude` and follow its sign-in prompts. Provider authentication and responses require internet access. Update the bundled CLI versions by rebuilding the APK.
 
-Open **AI CLI → OpenAI-compatible Agent → Configure** to enter your provider's base URL, model ID, and API key. The standalone runtime sends Chat Completions requests to the configured endpoint. Launch `api-agent` from the project terminal's agent strip. Use `/add <project file>` to include a file with your next prompt and `/clear` to reset the session context.
+Open **AI CLI → OpenAI-compatible Agent → Configure** to enter your provider's base URL, model ID, and API key (supports HTTPS endpoints and local loopback HTTP endpoints such as `http://127.0.0.1:11434/v1` for offline LLMs). Launch `api-agent` from the project terminal's agent strip—it runs in-process in Kotlin over OkHttp with native Android DNS/TLS. Use `/add <project file>` to include a file with your next prompt and `/clear` to reset the session context.
 
 Use 16 KB-aligned executables and shared libraries. The packager accepts replacements through `--native-overrides`. To finish a standalone APK, prepare its uncompressed native entries, run SDK `zipalign -P 16`, and sign it with SDK `apksigner`.
 

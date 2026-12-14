@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,29 +22,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.CreateNewFolder
-import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Difference
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FindInPage
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,9 +37,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SecondaryScrollableTabRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -68,8 +48,10 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
@@ -86,12 +68,15 @@ import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.BuildLogLocation
 import id.narutama.devkit.core.designsystem.AdjustableHorizontalSplitPane
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
+import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.designsystem.TrustBadge
 import id.narutama.devkit.core.editor.NarutamaCodeEditor
 import id.narutama.devkit.core.model.AgentId
 import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.BuildTask
+import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.GitBranchesInfo
 import id.narutama.devkit.core.model.GitCommitSummary
@@ -100,10 +85,12 @@ import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.JobEvent
 import id.narutama.devkit.core.model.JobId
 import id.narutama.devkit.core.model.JobSnapshot
+import id.narutama.devkit.core.model.JobStatus
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectBuildModel
 import id.narutama.devkit.core.model.ProjectSearchMatch
 import id.narutama.devkit.core.model.RunTarget
+import id.narutama.devkit.core.model.RuntimeMode
 import id.narutama.devkit.core.model.QueuedBuild
 import id.narutama.devkit.core.model.TerminalId
 import id.narutama.devkit.core.model.TerminalSession
@@ -144,6 +131,8 @@ enum class WorkspaceRightDockMode(val title: String) {
 @Composable
 fun AdaptiveIdeWorkspaceScreen(
     project: Project?,
+    telemetry: DeviceTelemetry? = null,
+    runtimeMode: RuntimeMode = RuntimeMode.STANDALONE_RND,
     allFilesFlat: List<FileEntry>,
     openTabs: List<OpenEditorTab>,
     activeTabPath: String?,
@@ -411,309 +400,663 @@ fun AdaptiveIdeWorkspaceScreen(
             } else false
         }
 
-    Column(modifier = shortcutModifier.background(forge.canvasBg)) {
-        // Top Unified IDE Header Bar
-        Surface(
-            color = forge.panelBg,
-            border = BorderStroke(1.dp, forge.hairlineBorder)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    IconButton(
-                        onClick = {
-                            showFileTreeOnWide = !showFileTreeOnWide
-                            phoneTab = if (phoneTab == WorkspacePhoneTab.FILES) WorkspacePhoneTab.EDITOR else WorkspacePhoneTab.FILES
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(Icons.Default.FolderOpen, contentDescription = "Toggle project file tree")
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = project.displayName,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${project.profileId} • ${gitStatus?.changes?.size ?: 0} diffs • ${project.trustState.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (project.trustState == TrustState.TRUSTED_EXECUTION) forge.emeraldVerified else forge.amberWarning,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+    val activeTab = openTabs.firstOrNull { it.relativePath == activeTabPath } ?: openTabs.firstOrNull()
+    val sourceJump = pendingSourceJump?.takeIf { it.relativePath == activeTabPath }
+    val gitChangesByPath = remember(gitStatus) {
+        gitStatus?.changes?.associate { it.relativePath to it.changeType.code }.orEmpty()
+    }
+    val currentBranch = gitBranches?.current ?: gitStatus?.branch ?: project.gitBranch
+    val isTrusted = project.trustState == TrustState.TRUSTED_EXECUTION
+    val isBuildRunning = activeJob != null && !activeJob.status.isTerminal
+    val isBuildFailed = activeJob?.status == JobStatus.FAILED || activeJob?.status == JobStatus.INTERRUPTED
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (project.trustState != TrustState.TRUSTED_EXECUTION) {
-                        FilledTonalButton(
-                            onClick = onGrantProjectTrust,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+    BoxWithConstraints(modifier = shortcutModifier.background(forge.canvasBg)) {
+        val isWideScreen = maxWidth >= 720.dp
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // =========================================================================
+            // TOP WORKSPACE BAR (Adaptive: Compact on Phone, Desktop Command Bar on DeX)
+            // =========================================================================
+            Surface(
+                color = forge.panelBg,
+                border = BorderStroke(1.dp, forge.hairlineBorder)
+            ) {
+                if (isWideScreen) {
+                    // TABLET / SAMSUNG DeX UNIFIED WORKBENCH HEADER
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Trust Repo")
+                            Surface(
+                                onClick = { showFileTreeOnWide = !showFileTreeOnWide },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (showFileTreeOnWide) forge.cyanBg else forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, if (showFileTreeOnWide) forge.cyanFocus.copy(alpha = 0.4f) else forge.hairlineBorder),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        NarutamaIcons.SidebarToggle,
+                                        contentDescription = "Toggle project file tree",
+                                        tint = if (showFileTreeOnWide) forge.cyanFocus else forge.mutedText,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = project.displayName,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            StatusPill(
+                                label = currentBranch,
+                                fgColor = forge.violetGit,
+                                bgColor = forge.violetBg,
+                                showDot = false
+                            )
+                            if (isTrusted) {
+                                TrustBadge(trustState = project.trustState)
+                            } else {
+                                FilledTonalButton(
+                                    onClick = onGrantProjectTrust,
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = forge.amberBg,
+                                        contentColor = forge.amberWarning
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(NarutamaIcons.ShieldTrust, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Trust Repo", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+
+                        // Center Command Omnibox (Ctrl+P)
+                        Surface(
+                            onClick = { showQuickOpenDialog = true },
+                            shape = RoundedCornerShape(8.dp),
+                            color = forge.codeGutterBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder),
+                            modifier = Modifier.width(280.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        NarutamaIcons.SearchCommand,
+                                        contentDescription = null,
+                                        tint = forge.mutedText,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "Quick Open...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = forge.mutedText
+                                    )
+                                }
+                                Text(
+                                    text = "Ctrl+P",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.mutedText
+                                )
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Surface(
+                                onClick = { showSearchInFilesDialog = true },
+                                shape = RoundedCornerShape(8.dp),
+                                color = forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, forge.hairlineBorder),
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        NarutamaIcons.SearchInFiles,
+                                        contentDescription = "Search in Files (Ctrl+Shift+F)",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            runTarget?.let { rt ->
+                                StatusPill(
+                                    label = "${rt.module} · ${rt.variant}",
+                                    fgColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    bgColor = forge.elevatedCardBg,
+                                    showDot = false
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    onRunDebug()
+                                    rightDockMode = WorkspaceRightDockMode.BUILD
+                                    phoneTab = WorkspacePhoneTab.BUILD
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = forge.emeraldVerified,
+                                    contentColor = Color(0xFF021D14)
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Run Debug", maxLines = 1)
+                            }
                         }
                     }
-                    IconButton(onClick = { showSearchInFilesDialog = true }) {
-                        Icon(Icons.Default.FindInPage, contentDescription = "Search in Files (Ctrl+Shift+F)")
-                    }
-                    IconButton(onClick = { showQuickOpenDialog = true }) {
-                        Icon(Icons.Default.Search, contentDescription = "Quick Open File (Ctrl+P)")
-                    }
-                    Button(
-                        onClick = {
-                            onRunDebug()
-                            rightDockMode = WorkspaceRightDockMode.BUILD
-                            phoneTab = WorkspacePhoneTab.BUILD
-                        },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                } else {
+                    // PHONE STREAMLINED SINGLE-ROW IDE HEADER
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Run Debug")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                onClick = onGoToProjects,
+                                shape = RoundedCornerShape(8.dp),
+                                color = forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, forge.hairlineBorder),
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        NarutamaIcons.Back,
+                                        contentDescription = "Back to Projects",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = project.displayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isTrusted) forge.emeraldVerified else forge.amberWarning)
+                                    )
+                                    Text(
+                                        text = "$currentBranch · ${if (isTrusted) "Trusted" else "Read-Only"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = forge.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (!isTrusted) {
+                                Surface(
+                                    onClick = onGrantProjectTrust,
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = forge.amberBg,
+                                    border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.5f)),
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            NarutamaIcons.ShieldTrust,
+                                            contentDescription = "Trust Repo",
+                                            tint = forge.amberWarning,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(
+                                onClick = { showSearchInFilesDialog = true },
+                                shape = RoundedCornerShape(8.dp),
+                                color = forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, forge.hairlineBorder),
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        NarutamaIcons.SearchInFiles,
+                                        contentDescription = "Search in Files",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { showQuickOpenDialog = true },
+                                shape = RoundedCornerShape(8.dp),
+                                color = forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, forge.hairlineBorder),
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        NarutamaIcons.SearchCommand,
+                                        contentDescription = "Quick Open File",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    onRunDebug()
+                                    rightDockMode = WorkspaceRightDockMode.BUILD
+                                    phoneTab = WorkspacePhoneTab.BUILD
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = forge.emeraldVerified,
+                                    contentColor = Color(0xFF021D14)
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Run", maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        val activeTab = openTabs.firstOrNull { it.relativePath == activeTabPath } ?: openTabs.firstOrNull()
-        val sourceJump = pendingSourceJump?.takeIf { it.relativePath == activeTabPath }
-
-        BoxWithConstraints(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-        ) {
-            val isWideScreen = maxWidth >= 720.dp
-
-            if (isWideScreen) {
-                // TABLET / FOLDABLE / SAMSUNG DeX MULTI-PANE LAYOUT
-                Row(modifier = Modifier.fillMaxSize()) {
-                    if (showFileTreeOnWide) {
-                        WorkspaceFileTreePane(
-                            files = allFilesFlat,
-                            selectedPath = activeTab?.relativePath,
-                            onSelectFile = openWorkspaceFile,
-                            onNewFileClick = { showNewFileDialog = true },
-                            onNewFolderClick = { showNewFolderDialog = true },
-                            onRenameFile = onRenameFile,
-                            onDeleteFile = onDeleteFile,
-                            onRefreshTree = onRefreshGit,
-                            modifier = Modifier
-                                .width(245.dp)
-                                .fillMaxHeight()
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .fillMaxHeight()
-                                .background(forge.hairlineBorder)
-                        )
-                    }
-
-                    AdjustableHorizontalSplitPane(
-                        initialLeftWeight = 0.55f,
-                        leftPane = {
-                            EditorTabsAndSurface(
-                                openTabs = openTabs,
-                                activeTab = activeTab,
-                                fontSizeSp = editorFontSizeSp,
-                                tabSpaces = editorTabSpaces,
-                                wordWrap = editorWordWrap,
-                                isProjectReadOnly = project.trustState == TrustState.REVOKED,
-                                onSelectTab = openWorkspaceFile,
-                                onCloseTab = onCloseTab,
-                                onContentChange = { path, text -> onEditTabContent(path, text) },
-                                onSaveClick = onSaveActiveFile,
-                                onReloadFromDisk = { path -> onReloadConflictFromDisk(path) },
-                                onReviewDisk = { path -> onReviewDiskConflict(path) },
-                                sourceJump = sourceJump,
-                                onSourceJumpHandled = { pendingSourceJump = null }
-                            )
-                        },
-                        rightPane = {
-                            Column(modifier = Modifier.fillMaxSize()) {
-                                Surface(
-                                    color = forge.panelBg,
-                                    border = BorderStroke(1.dp, forge.hairlineBorder)
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        WorkspaceRightDockMode.entries.forEach { mode ->
-                                            val label = when (mode) {
-                                                WorkspaceRightDockMode.GIT -> "Git Diff (${gitStatus?.changes?.size ?: 0})"
-                                                WorkspaceRightDockMode.TERMINAL -> "AI / PTY (${terminalSessions.size})"
-                                                WorkspaceRightDockMode.BUILD -> "Build"
-                                            }
-                                            FilterChip(
-                                                selected = rightDockMode == mode,
-                                                onClick = { rightDockMode = mode },
-                                                label = { Text(label) }
-                                            )
-                                        }
-                                    }
-                                }
-
-                                when (rightDockMode) {
-                                    WorkspaceRightDockMode.TERMINAL -> TerminalCenterPanel(
-                                        sessions = terminalSessions,
-                                        activeSessionId = activeTerminalId,
-                                        renderedLines = terminalLines,
-                                        plainTranscript = terminalTranscript,
-                                        fontSizeSp = terminalFontSizeSp,
-                                        showAccessoryBar = showTerminalAccessoryBar,
-                                        openAiAgentAvailable = openAiAgentAvailable,
-                                        onSelectSession = onSelectTerminalSession,
-                                        onStartAgentSession = onStartAgentSession,
-                                        onStopActiveSession = onStopTerminalSession,
-                                        onSendBytes = onSendTerminalBytes,
-                                        onResizeGrid = onResizeTerminalGrid,
-                                        onCopiedTranscript = onCopiedTerminalTranscript,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    WorkspaceRightDockMode.BUILD -> buildPanel(Modifier.weight(1f))
-                                    WorkspaceRightDockMode.GIT -> GitChangesPanel(
-                                        gitStatus = gitStatus,
-                                        gitDiff = gitDiff,
-                                        gitBranches = gitBranches,
-                                        gitCommits = gitCommits,
-                                        onRefreshGit = onRefreshGit,
-                                        onStageAll = onStageAllGit,
-                                        onStageFile = onStageFileGit,
-                                        onUnstageFile = onUnstageFileGit,
-                                        onDiscardFile = onDiscardFileGit,
-                                        onCommitChanges = onCommitGit,
-                                        onCheckoutBranch = onCheckoutBranchGit,
-                                        onPullGit = onPullGit,
-                                        onPushGit = onPushGit,
-                                        onOpenFileInEditor = openWorkspaceFile,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-                        }
-                    )
-                }
-            } else {
-                // COMPACT PHONE PORTRAIT LAYOUT
-                Column(modifier = Modifier.fillMaxSize()) {
-                    SecondaryScrollableTabRow(
-                        selectedTabIndex = phoneTab.ordinal,
-                        edgePadding = 8.dp,
-                        containerColor = forge.panelBg
-                    ) {
-                        WorkspacePhoneTab.entries.forEach { tab ->
-                            val badgeTitle = when (tab) {
-                                WorkspacePhoneTab.GIT -> "Git (${gitStatus?.changes?.size ?: 0})"
-                                WorkspacePhoneTab.TERMINAL -> "AI / PTY (${terminalSessions.size})"
-                                else -> tab.title
-                            }
-                            Tab(
-                                selected = phoneTab == tab,
-                                onClick = { phoneTab = tab },
-                                text = { Text(badgeTitle) },
-                                icon = {
-                                    val ic = when (tab) {
-                                        WorkspacePhoneTab.FILES -> Icons.Default.Folder
-                                        WorkspacePhoneTab.EDITOR -> Icons.Default.Code
-                                        WorkspacePhoneTab.TERMINAL -> Icons.Default.Terminal
-                                        WorkspacePhoneTab.BUILD -> Icons.Default.Build
-                                        WorkspacePhoneTab.GIT -> Icons.Default.Difference
-                                    }
-                                    Icon(ic, contentDescription = null, modifier = Modifier.size(16.dp))
-                                }
-                            )
-                        }
-                    }
-
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (phoneTab) {
-                            WorkspacePhoneTab.FILES -> WorkspaceFileTreePane(
+            // =========================================================================
+            // WORKSPACE MAIN BODY
+            // =========================================================================
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                if (isWideScreen) {
+                    // TABLET / FOLDABLE / SAMSUNG DeX MULTI-PANE LAYOUT
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        if (showFileTreeOnWide) {
+                            WorkspaceFileTreePane(
                                 files = allFilesFlat,
                                 selectedPath = activeTab?.relativePath,
-                                onSelectFile = { path ->
-                                    openWorkspaceFile(path)
-                                    phoneTab = WorkspacePhoneTab.EDITOR
-                                },
+                                gitChangesByPath = gitChangesByPath,
+                                onSelectFile = openWorkspaceFile,
                                 onNewFileClick = { showNewFileDialog = true },
                                 onNewFolderClick = { showNewFolderDialog = true },
                                 onRenameFile = onRenameFile,
                                 onDeleteFile = onDeleteFile,
                                 onRefreshTree = onRefreshGit,
-                                modifier = Modifier.fillMaxSize()
+                                modifier = Modifier
+                                    .width(236.dp)
+                                    .fillMaxHeight()
                             )
-                            WorkspacePhoneTab.EDITOR -> EditorTabsAndSurface(
-                                openTabs = openTabs,
-                                activeTab = activeTab,
-                                fontSizeSp = editorFontSizeSp,
-                                tabSpaces = editorTabSpaces,
-                                wordWrap = editorWordWrap,
-                                isProjectReadOnly = project.trustState == TrustState.REVOKED,
-                                onSelectTab = openWorkspaceFile,
-                                onCloseTab = onCloseTab,
-                                onContentChange = onEditTabContent,
-                                onSaveClick = onSaveActiveFile,
-                                onReloadFromDisk = onReloadConflictFromDisk,
-                                onReviewDisk = onReviewDiskConflict,
-                                sourceJump = sourceJump,
-                                onSourceJumpHandled = { pendingSourceJump = null }
+                            Box(
+                                modifier = Modifier
+                                    .width(1.dp)
+                                    .fillMaxHeight()
+                                    .background(forge.hairlineBorder)
                             )
-                            WorkspacePhoneTab.TERMINAL -> TerminalCenterPanel(
-                                sessions = terminalSessions,
-                                activeSessionId = activeTerminalId,
-                                renderedLines = terminalLines,
-                                plainTranscript = terminalTranscript,
-                                fontSizeSp = terminalFontSizeSp,
-                                showAccessoryBar = showTerminalAccessoryBar,
-                                openAiAgentAvailable = openAiAgentAvailable,
-                                onSelectSession = onSelectTerminalSession,
-                                onStartAgentSession = onStartAgentSession,
-                                onStopActiveSession = onStopTerminalSession,
-                                onSendBytes = onSendTerminalBytes,
-                                onResizeGrid = onResizeTerminalGrid,
-                                onCopiedTranscript = onCopiedTerminalTranscript,
-                                modifier = Modifier.fillMaxSize()
+                        }
+
+                        AdjustableHorizontalSplitPane(
+                            initialLeftWeight = 0.56f,
+                            leftPane = {
+                                EditorTabsAndSurface(
+                                    openTabs = openTabs,
+                                    activeTab = activeTab,
+                                    showBreadcrumbs = true,
+                                    fontSizeSp = editorFontSizeSp,
+                                    tabSpaces = editorTabSpaces,
+                                    wordWrap = editorWordWrap,
+                                    isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                                    onSelectTab = openWorkspaceFile,
+                                    onCloseTab = onCloseTab,
+                                    onContentChange = { path, text -> onEditTabContent(path, text) },
+                                    onSaveClick = onSaveActiveFile,
+                                    onReloadFromDisk = { path -> onReloadConflictFromDisk(path) },
+                                    onReviewDisk = { path -> onReviewDiskConflict(path) },
+                                    sourceJump = sourceJump,
+                                    onSourceJumpHandled = { pendingSourceJump = null }
+                                )
+                            },
+                            rightPane = {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Surface(
+                                        color = forge.panelBg,
+                                        border = BorderStroke(1.dp, forge.hairlineBorder)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                WorkspaceRightDockMode.entries.forEach { mode ->
+                                                    val label = when (mode) {
+                                                        WorkspaceRightDockMode.GIT -> "Git (${gitStatus?.changes?.size ?: 0})"
+                                                        WorkspaceRightDockMode.TERMINAL -> "AI / PTY (${terminalSessions.size})"
+                                                        WorkspaceRightDockMode.BUILD -> "Build"
+                                                    }
+                                                    val selected = rightDockMode == mode
+                                                    Surface(
+                                                        onClick = { rightDockMode = mode },
+                                                        shape = RoundedCornerShape(7.dp),
+                                                        color = if (selected) forge.cyanBg else forge.elevatedCardBg,
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (selected) forge.cyanFocus.copy(alpha = 0.6f) else forge.hairlineBorder
+                                                        )
+                                                    ) {
+                                                        Text(
+                                                            text = label,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = if (selected) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = "Ctrl+`",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = forge.mutedText
+                                            )
+                                        }
+                                    }
+
+                                    when (rightDockMode) {
+                                        WorkspaceRightDockMode.TERMINAL -> TerminalCenterPanel(
+                                            sessions = terminalSessions,
+                                            activeSessionId = activeTerminalId,
+                                            renderedLines = terminalLines,
+                                            plainTranscript = terminalTranscript,
+                                            fontSizeSp = terminalFontSizeSp,
+                                            showAccessoryBar = showTerminalAccessoryBar,
+                                            openAiAgentAvailable = openAiAgentAvailable,
+                                            onSelectSession = onSelectTerminalSession,
+                                            onStartAgentSession = onStartAgentSession,
+                                            onStopActiveSession = onStopTerminalSession,
+                                            onSendBytes = onSendTerminalBytes,
+                                            onResizeGrid = onResizeTerminalGrid,
+                                            onCopiedTranscript = onCopiedTerminalTranscript,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        WorkspaceRightDockMode.BUILD -> buildPanel(Modifier.weight(1f))
+                                        WorkspaceRightDockMode.GIT -> GitChangesPanel(
+                                            gitStatus = gitStatus,
+                                            gitDiff = gitDiff,
+                                            gitBranches = gitBranches,
+                                            gitCommits = gitCommits,
+                                            onRefreshGit = onRefreshGit,
+                                            onStageAll = onStageAllGit,
+                                            onStageFile = onStageFileGit,
+                                            onUnstageFile = onUnstageFileGit,
+                                            onDiscardFile = onDiscardFileGit,
+                                            onCommitChanges = onCommitGit,
+                                            onCheckoutBranch = onCheckoutBranchGit,
+                                            onPullGit = onPullGit,
+                                            onPushGit = onPushGit,
+                                            onOpenFileInEditor = openWorkspaceFile,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        )
+                    }
+                } else {
+                    // COMPACT PHONE PORTRAIT LAYOUT (Full-height content + bottom Workbench Dock)
+                    when (phoneTab) {
+                        WorkspacePhoneTab.FILES -> WorkspaceFileTreePane(
+                            files = allFilesFlat,
+                            selectedPath = activeTab?.relativePath,
+                            gitChangesByPath = gitChangesByPath,
+                            onSelectFile = { path ->
+                                openWorkspaceFile(path)
+                                phoneTab = WorkspacePhoneTab.EDITOR
+                            },
+                            onNewFileClick = { showNewFileDialog = true },
+                            onNewFolderClick = { showNewFolderDialog = true },
+                            onRenameFile = onRenameFile,
+                            onDeleteFile = onDeleteFile,
+                            onRefreshTree = onRefreshGit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        WorkspacePhoneTab.EDITOR -> EditorTabsAndSurface(
+                            openTabs = openTabs,
+                            activeTab = activeTab,
+                            showBreadcrumbs = false,
+                            fontSizeSp = editorFontSizeSp,
+                            tabSpaces = editorTabSpaces,
+                            wordWrap = editorWordWrap,
+                            isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                            onSelectTab = openWorkspaceFile,
+                            onCloseTab = onCloseTab,
+                            onContentChange = onEditTabContent,
+                            onSaveClick = onSaveActiveFile,
+                            onReloadFromDisk = onReloadConflictFromDisk,
+                            onReviewDisk = onReviewDiskConflict,
+                            sourceJump = sourceJump,
+                            onSourceJumpHandled = { pendingSourceJump = null }
+                        )
+                        WorkspacePhoneTab.TERMINAL -> TerminalCenterPanel(
+                            sessions = terminalSessions,
+                            activeSessionId = activeTerminalId,
+                            renderedLines = terminalLines,
+                            plainTranscript = terminalTranscript,
+                            fontSizeSp = terminalFontSizeSp,
+                            showAccessoryBar = showTerminalAccessoryBar,
+                            openAiAgentAvailable = openAiAgentAvailable,
+                            onSelectSession = onSelectTerminalSession,
+                            onStartAgentSession = onStartAgentSession,
+                            onStopActiveSession = onStopTerminalSession,
+                            onSendBytes = onSendTerminalBytes,
+                            onResizeGrid = onResizeTerminalGrid,
+                            onCopiedTranscript = onCopiedTerminalTranscript,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        WorkspacePhoneTab.BUILD -> buildPanel(Modifier.fillMaxSize())
+                        WorkspacePhoneTab.GIT -> GitChangesPanel(
+                            gitStatus = gitStatus,
+                            gitDiff = gitDiff,
+                            gitBranches = gitBranches,
+                            gitCommits = gitCommits,
+                            onRefreshGit = onRefreshGit,
+                            onStageAll = onStageAllGit,
+                            onStageFile = onStageFileGit,
+                            onUnstageFile = onUnstageFileGit,
+                            onDiscardFile = onDiscardFileGit,
+                            onCommitChanges = onCommitGit,
+                            onCheckoutBranch = onCheckoutBranchGit,
+                            onPullGit = onPullGit,
+                            onPushGit = onPushGit,
+                            onOpenFileInEditor = { path ->
+                                openWorkspaceFile(path)
+                                phoneTab = WorkspacePhoneTab.EDITOR
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+
+            // =========================================================================
+            // BOTTOM BAR: 28dp IDE Status Bar on Tablet/DeX, Thumb Workbench Dock on Phone
+            // =========================================================================
+            if (isWideScreen) {
+                Surface(
+                    color = forge.panelBg,
+                    border = BorderStroke(1.dp, forge.hairlineBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 12.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (telemetry?.isLowMemoryWarning == true) forge.amberWarning
+                                        else forge.emeraldVerified
+                                    )
                             )
-                            WorkspacePhoneTab.BUILD -> buildPanel(Modifier.fillMaxSize())
-                            WorkspacePhoneTab.GIT -> GitChangesPanel(
-                                gitStatus = gitStatus,
-                                gitDiff = gitDiff,
-                                gitBranches = gitBranches,
-                                gitCommits = gitCommits,
-                                onRefreshGit = onRefreshGit,
-                                onStageAll = onStageAllGit,
-                                onStageFile = onStageFileGit,
-                                onUnstageFile = onUnstageFileGit,
-                                onDiscardFile = onDiscardFileGit,
-                                onCommitChanges = onCommitGit,
-                                onCheckoutBranch = onCheckoutBranchGit,
-                                onPullGit = onPullGit,
-                                onPushGit = onPushGit,
-                                onOpenFileInEditor = { path ->
-                                    openWorkspaceFile(path)
-                                    phoneTab = WorkspacePhoneTab.EDITOR
-                                },
-                                modifier = Modifier.fillMaxSize()
+                            val telSummary = telemetry?.let { tel ->
+                                val availGb = String.format("%.1f", tel.availableRamMiB / 1024.0)
+                                val totalGb = (tel.totalRamMiB / 1024).coerceAtLeast(1)
+                                "${runtimeMode.label}  ·  RAM $availGb/${totalGb} GB  ·  ${tel.freeStorageMiB / 1024} GB Free  ·  ${tel.thermalStatusLabel}  ·  -Xmx${maxHeapMiB}m (${workers}w)"
+                            } ?: "${runtimeMode.label}  ·  -Xmx${maxHeapMiB}m (${workers}w)"
+                            Text(
+                                text = telSummary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.emeraldVerified,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        val activeExt = activeTab?.relativePath?.substringAfterLast('.', "")?.uppercase()?.ifBlank { "TXT" } ?: "IDLE"
+                        Text(
+                            text = "Spaces: $editorTabSpaces  ·  UTF-8  ·  $activeExt  ·  ${project.profileId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = forge.mutedText,
+                            maxLines = 1
+                        )
+                    }
+                }
+            } else {
+                // MOBILE IDE BOTTOM WORKBENCH DOCK (Files | Code | AI PTY | Build | Git)
+                Surface(
+                    color = forge.panelBg,
+                    border = BorderStroke(1.dp, forge.hairlineBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        WorkspacePhoneTab.entries.forEach { tab ->
+                            val selected = phoneTab == tab
+                            val tabIcon = when (tab) {
+                                WorkspacePhoneTab.FILES -> NarutamaIcons.Folder
+                                WorkspacePhoneTab.EDITOR -> NarutamaIcons.IdeCode
+                                WorkspacePhoneTab.TERMINAL -> NarutamaIcons.TerminalPty
+                                WorkspacePhoneTab.BUILD -> NarutamaIcons.Build
+                                WorkspacePhoneTab.GIT -> NarutamaIcons.GitBranch
+                            }
+                            val tabLabel = when (tab) {
+                                WorkspacePhoneTab.FILES -> "Files"
+                                WorkspacePhoneTab.EDITOR -> "Code"
+                                WorkspacePhoneTab.TERMINAL -> "AI PTY"
+                                WorkspacePhoneTab.BUILD -> "Build"
+                                WorkspacePhoneTab.GIT -> "Git"
+                            }
+                            val badgeText = when (tab) {
+                                WorkspacePhoneTab.TERMINAL -> terminalSessions.size.takeIf { it > 0 }?.toString()
+                                WorkspacePhoneTab.GIT -> gitStatus?.changes?.size?.takeIf { it > 0 }?.toString()
+                                WorkspacePhoneTab.BUILD -> when {
+                                    isBuildRunning -> "•"
+                                    isBuildFailed -> "!"
+                                    else -> null
+                                }
+                                else -> null
+                            }
+                            val badgeColor = when (tab) {
+                                WorkspacePhoneTab.GIT -> forge.violetGit
+                                WorkspacePhoneTab.BUILD -> if (isBuildFailed) forge.coralError else forge.cyanFocus
+                                else -> forge.emeraldVerified
+                            }
+                            Surface(
+                                onClick = { phoneTab = tab },
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (selected) forge.cyanBg else forge.elevatedCardBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) forge.cyanFocus.copy(alpha = 0.55f) else forge.hairlineBorder
+                                ),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 2.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = tabIcon,
+                                            contentDescription = tabLabel,
+                                            tint = if (selected) forge.cyanFocus else forge.mutedText,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        if (badgeText != null) {
+                                            Text(
+                                                text = badgeText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = badgeColor
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = tabLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -726,6 +1069,7 @@ fun AdaptiveIdeWorkspaceScreen(
 private fun WorkspaceFileTreePane(
     files: List<FileEntry>,
     selectedPath: String?,
+    gitChangesByPath: Map<String, String> = emptyMap(),
     onSelectFile: (String) -> Unit,
     onNewFileClick: () -> Unit,
     onNewFolderClick: () -> Unit,
@@ -815,13 +1159,13 @@ private fun WorkspaceFileTreePane(
             Text("PROJECT FILES", style = MaterialTheme.typography.labelMedium, color = forge.mutedText)
             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                 IconButton(onClick = onNewFileClick, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.Add, contentDescription = "Create new file", modifier = Modifier.size(18.dp))
+                    Icon(NarutamaIcons.FileNew, contentDescription = "Create new file", modifier = Modifier.size(16.dp))
                 }
                 IconButton(onClick = onNewFolderClick, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.CreateNewFolder, contentDescription = "Create new folder", modifier = Modifier.size(17.dp))
+                    Icon(NarutamaIcons.FolderNew, contentDescription = "Create new folder", modifier = Modifier.size(16.dp))
                 }
                 IconButton(onClick = onRefreshTree, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh file tree", modifier = Modifier.size(16.dp))
+                    Icon(NarutamaIcons.Refresh, contentDescription = "Refresh file tree", modifier = Modifier.size(15.dp))
                 }
             }
         }
@@ -853,14 +1197,14 @@ private fun WorkspaceFileTreePane(
                 ) {
                     if (entry.isDirectory) {
                         Icon(
-                            imageVector = if (isCollapsed) Icons.Default.KeyboardArrowRight else Icons.Default.KeyboardArrowDown,
+                            imageVector = if (isCollapsed) NarutamaIcons.ChevronRight else NarutamaIcons.ChevronDown,
                             contentDescription = if (isCollapsed) "Expand ${entry.name}" else "Collapse ${entry.name}",
                             tint = forge.mutedText,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
                     Icon(
-                        imageVector = if (entry.isDirectory) Icons.Default.Folder else Icons.Default.Description,
+                        imageVector = if (entry.isDirectory) NarutamaIcons.Folder else NarutamaIcons.FileCode,
                         contentDescription = null,
                         tint = if (entry.isDirectory) forge.amberWarning else forge.cyanFocus,
                         modifier = Modifier.size(15.dp)
@@ -874,6 +1218,15 @@ private fun WorkspaceFileTreePane(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    val gitBadge = gitChangesByPath[entry.relativePath]
+                    if (gitBadge != null) {
+                        Text(
+                            text = gitBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (gitBadge == "A") forge.emeraldVerified else forge.amberWarning,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                    }
                     IconButton(
                         onClick = {
                             renameInput = entry.relativePath
@@ -882,7 +1235,7 @@ private fun WorkspaceFileTreePane(
                         modifier = Modifier.size(24.dp)
                     ) {
                         Icon(
-                            Icons.Default.Edit,
+                            NarutamaIcons.Edit,
                             contentDescription = "Rename ${entry.name}",
                             tint = forge.mutedText,
                             modifier = Modifier.size(13.dp)
@@ -893,7 +1246,7 @@ private fun WorkspaceFileTreePane(
                         modifier = Modifier.size(24.dp)
                     ) {
                         Icon(
-                            Icons.Default.DeleteOutline,
+                            NarutamaIcons.Trash,
                             contentDescription = "Delete ${entry.name}",
                             tint = forge.mutedText,
                             modifier = Modifier.size(13.dp)
@@ -909,6 +1262,7 @@ private fun WorkspaceFileTreePane(
 private fun EditorTabsAndSurface(
     openTabs: List<OpenEditorTab>,
     activeTab: OpenEditorTab?,
+    showBreadcrumbs: Boolean = false,
     fontSizeSp: Int,
     tabSpaces: Int,
     wordWrap: Boolean,
@@ -939,7 +1293,7 @@ private fun EditorTabsAndSurface(
                         val shortName = tab.relativePath.substringAfterLast('/')
                         Surface(
                             onClick = { onSelectTab(tab.relativePath) },
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(7.dp),
                             color = if (isActive) forge.cyanBg else forge.elevatedCardBg,
                             border = BorderStroke(1.dp, if (isActive) forge.cyanFocus else forge.hairlineBorder)
                         ) {
@@ -956,16 +1310,46 @@ private fun EditorTabsAndSurface(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Icon(
-                                    Icons.Default.Close,
+                                    NarutamaIcons.Close,
                                     contentDescription = "Close $shortName",
                                     modifier = Modifier
-                                        .size(14.dp)
+                                        .size(13.dp)
                                         .clickable { onCloseTab(tab.relativePath) },
                                     tint = forge.mutedText
                                 )
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (showBreadcrumbs && activeTab != null) {
+            Surface(
+                color = forge.codeGutterBg,
+                border = BorderStroke(1.dp, forge.hairlineBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = activeTab.relativePath.replace("/", " > "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = forge.mutedText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "$tabSpaces spaces · UTF-8",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = forge.mutedText.copy(alpha = 0.75f)
+                    )
                 }
             }
         }

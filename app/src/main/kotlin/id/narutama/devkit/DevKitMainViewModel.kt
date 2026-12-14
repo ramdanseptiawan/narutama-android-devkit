@@ -1130,6 +1130,28 @@ class DevKitMainViewModel(
         viewModelScope.launch { container.preferencesRepository.setBuildOffline(enabled) }
     }
 
+    fun clearAllCaches() {
+        viewModelScope.launch {
+            runCatching {
+                val bridgeBytes = backend.clearCaches()
+                val appBytes = container.clearAppSideCaches()
+                val totalMiB = (bridgeBytes + appBytes) / (1024.0 * 1024.0)
+                val telemetry = telemetryReader.readDeviceTelemetry()
+                val doctor = runCatching { backend.doctor() }.getOrNull()
+                _uiState.update { state ->
+                    state.copy(
+                        telemetry = telemetry,
+                        doctorReport = doctor ?: state.doctorReport
+                    )
+                }
+                val formatted = if (totalMiB >= 1.0) "%.1f MiB".format(totalMiB) else "${(bridgeBytes + appBytes) / 1024} KiB"
+                postMessage("Cleared $formatted of Gradle, Maven, and temporary build caches.")
+            }.onFailure { err ->
+                postMessage("Clear cache failed: ${err.message}")
+            }
+        }
+    }
+
     fun prepareProjectFolder(project: Project) { pendingProjectFolder = project }
 
     fun importProjectFolder(uri: Uri) {
@@ -1416,8 +1438,9 @@ class DevKitMainViewModel(
     fun sendTerminalBytes(bytes: ByteArray) {
         val activeId = _uiState.value.activeTerminalId ?: return
         val conn = activeConnections[activeId.value] ?: return
+        val payload = terminalBuffers[activeId.value]?.translateOutboundBytes(bytes) ?: bytes
         viewModelScope.launch {
-            conn.sendInput(bytes)
+            conn.sendInput(payload)
         }
     }
 

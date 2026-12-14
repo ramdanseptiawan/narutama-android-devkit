@@ -250,6 +250,27 @@ class EmbeddedBridgeBackend(
         }
     }
 
+    override suspend fun clearCaches(): Long = withContext(ioDispatcher) {
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/cache/clear")
+            .authorized(token)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newBuilder().readTimeout(120, TimeUnit.SECONDS).build().newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val message = runCatching {
+                    json.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.contentOrNull
+                }.getOrNull()
+                error(message ?: "Could not clear caches (HTTP ${resp.code}).")
+            }
+            runCatching {
+                json.parseToJsonElement(body).jsonObject["clearedBytes"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            }.getOrNull() ?: 0L
+        }
+    }
+
     override suspend fun createTemplateProject(
         displayName: String,
         packageName: String,

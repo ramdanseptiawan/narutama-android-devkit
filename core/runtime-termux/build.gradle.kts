@@ -8,6 +8,12 @@ android {
     compileSdk = 36
     defaultConfig {
         minSdk = 31
+        ndk { abiFilters.add("arm64-v8a") }
+    }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

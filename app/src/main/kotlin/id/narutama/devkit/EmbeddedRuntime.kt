@@ -7,16 +7,11 @@ import android.net.Network
 import android.os.Build
 import android.system.Os
 import android.util.AtomicFile
-import id.narutama.devkit.core.model.RuntimeMode
-import id.narutama.devkit.core.runtimeapi.RuntimeBackend
-import kotlinx.coroutines.CancellationException
+import id.narutama.devkit.core.runtimetermux.standalone.StandaloneRuntimeConfig
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
-import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipInputStream
@@ -24,71 +19,84 @@ import java.util.zip.ZipInputStream
 internal class EmbeddedRuntime(private val context: Context) {
     private val startLock = Mutex()
     private val home = File(context.filesDir, "embedded-devkit")
-    private var process: Process? = null
+    @Volatile
+    private var preparedConfig: StandaloneRuntimeConfig? = null
     private var dnsCallbackRegistered = false
 
-    suspend fun ensureStarted(backend: RuntimeBackend) = withContext(Dispatchers.IO) {
+    suspend fun prepareRuntimeConfig(): StandaloneRuntimeConfig = withContext(Dispatchers.IO) {
         startLock.withLock {
-            if (process?.isAlive == true || existingBridgeIsReady(backend)) return@withLock
+            preparedConfig?.let { return@withLock it }
             require("arm64-v8a" in Build.SUPPORTED_ABIS) { "The bundled runtime requires ARM64." }
             val nativeDir = File(context.applicationInfo.nativeLibraryDir)
             val root = preparePayload(nativeDir)
             restoreCachedSdkPackages(root)
             val state = File(home, "state").apply { mkdirs() }
-            val pairing = File(state, "pairing/current_pair.json")
-            Files.deleteIfExists(pairing.toPath())
             val cache = File(context.cacheDir, "embedded-builds").apply { mkdirs() }
             val resolverConfig = state.resolve("resolv.conf")
             if (root.resolve("agents/inventory.json").isFile) trackDnsServers(resolverConfig)
             val javaHome = root.resolve("jdk")
-            val pythonHome = root.resolve("python")
-            val python = nativeDir.resolve("libnarutama_python.so")
-            val daemon = ProcessBuilder(
-                python.path, "-B", root.resolve("devkitd.py").path,
-                "--home", home.path, "--port", "0", "--embedded"
-            ).directory(home).redirectErrorStream(true).redirectOutput(state.resolve("bridge.log"))
-            daemon.environment().apply {
-                put("HOME", home.path)
-                put("TMPDIR", cache.path)
-                put("PYTHONHOME", pythonHome.path)
-                put("JAVA_HOME", javaHome.path)
-                put("ANDROID_HOME", root.resolve("sdk").path)
-                put("PATH", listOf(root.resolve("bin").path, javaHome.resolve("bin").path, "/system/bin").joinToString(":"))
-                put("SHELL", root.resolve("bin/bash").path)
-                put("LD_LIBRARY_PATH", listOf(root.resolve("lib"), pythonHome.resolve("lib"), javaHome.resolve("lib"),
-                    javaHome.resolve("lib/server"), nativeDir).joinToString(":"))
-                put("NARUTAMA_GRADLE_LAUNCHER", root.resolve("gradle/lib/gradle-gradle-cli-main-9.1.0.jar").path)
-                put("NARUTAMA_MAVEN_REPO", root.resolve("maven").path)
-                put("NARUTAMA_AAPT2", root.resolve("sdk/build-tools/36.0.0/aapt2").path)
-                put("NARUTAMA_BUNDLED_TOOLS", root.resolve("bin").path)
-                put("NARUTAMA_RESOLV_CONF", resolverConfig.path)
-                put("SSL_CERT_FILE", root.resolve("ca-certificates.crt").path)
-                put("NODE_EXTRA_CA_CERTS", root.resolve("ca-certificates.crt").path)
-                put("OPENSSL_CONF", "/dev/null")
-                put("GIT_SSL_CAINFO", root.resolve("ca-certificates.crt").path)
-                put("GIT_EXEC_PATH", root.resolve("git/libexec").path)
-                put("GIT_CONFIG_NOSYSTEM", "1")
-                put("GIT_ATTR_NOSYSTEM", "1")
-                put("GIT_TEMPLATE_DIR", home.resolve("git-template").apply { mkdirs() }.path)
-            }
-            val child = daemon.start()
-            try {
-                val info = withTimeout(15_000) {
-                    while (!pairing.isFile) {
-                        check(child.isAlive) { "The bundled runtime stopped during startup." }
-                        delay(100)
-                    }
-                    JSONObject(pairing.readText())
-                }
-                backend.pairWithBridge(
-                    info.getString("endpoint"), info.getString("certSha256"), info.getString("oneTimeSecret")
-                )
-                process = child
-            } catch (failure: Exception) {
-                child.destroyForcibly()
-                throw failure
+            val env = linkedMapOf(
+                "HOME" to home.path,
+                "TMPDIR" to cache.path,
+                "JAVA_HOME" to javaHome.path,
+                "ANDROID_HOME" to root.resolve("sdk").path,
+                "PATH" to listOf(root.resolve("bin").path, javaHome.resolve("bin").path, "/system/bin").joinToString(":"),
+                "SHELL" to root.resolve("bin/bash").path,
+                "LD_LIBRARY_PATH" to listOf(
+                    root.resolve("lib"), javaHome.resolve("lib"),
+                    javaHome.resolve("lib/server"), nativeDir
+                ).joinToString(":"),
+                "NARUTAMA_GRADLE_LAUNCHER" to root.resolve("gradle/lib/gradle-gradle-cli-main-9.1.0.jar").path,
+                "NARUTAMA_MAVEN_REPO" to root.resolve("maven").path,
+                "NARUTAMA_LOCAL_MAVEN_CACHE" to home.resolve("cache/maven").apply { mkdirs() }.path,
+                "NARUTAMA_AAPT2" to root.resolve("sdk/build-tools/36.0.0/aapt2").path,
+                "NARUTAMA_BUNDLED_TOOLS" to root.resolve("bin").path,
+                "NARUTAMA_RESOLV_CONF" to resolverConfig.path,
+                "SSL_CERT_FILE" to root.resolve("ca-certificates.crt").path,
+                "NODE_EXTRA_CA_CERTS" to root.resolve("ca-certificates.crt").path,
+                "OPENSSL_CONF" to "/dev/null",
+                "GIT_SSL_CAINFO" to root.resolve("ca-certificates.crt").path,
+                "GIT_EXEC_PATH" to root.resolve("git/libexec").path,
+                "GIT_CONFIG_NOSYSTEM" to "1",
+                "GIT_ATTR_NOSYSTEM" to "1",
+                "GIT_TEMPLATE_DIR" to home.resolve("git-template").apply { mkdirs() }.path
+            )
+            StandaloneRuntimeConfig(home, root, nativeDir, env).also { preparedConfig = it }
+        }
+    }
+
+    suspend fun clearAppSideCaches(): Long = withContext(Dispatchers.IO) {
+        var cleared = 0L
+        fun deleteChildren(dir: File) {
+            if (!dir.isDirectory) return
+            dir.listFiles().orEmpty().forEach { child ->
+                cleared += sizeOf(child)
+                child.deleteRecursively()
             }
         }
+        val buildTmp = File(context.cacheDir, "embedded-builds")
+        deleteChildren(buildTmp)
+        buildTmp.mkdirs()
+
+        val activeVersion = runCatching {
+            context.assets.open("narutama-embedded/version").bufferedReader().use { it.readText().trim() }
+        }.getOrNull()
+        val toolchainRoot = File(context.filesDir, "embedded-toolchain")
+        if (toolchainRoot.isDirectory && activeVersion != null) {
+            toolchainRoot.listFiles().orEmpty().forEach { entry ->
+                if (entry.isDirectory && entry.name != activeVersion && entry.name.matches(Regex("[0-9a-f]{64}"))) {
+                    cleared += sizeOf(entry)
+                    entry.deleteRecursively()
+                }
+            }
+        }
+        cleared
+    }
+
+    private fun sizeOf(file: File): Long {
+        if (Files.isSymbolicLink(file.toPath())) return 0L
+        if (file.isFile) return file.length()
+        return file.listFiles().orEmpty().sumOf(::sizeOf)
     }
 
     private fun restoreCachedSdkPackages(root: File) {
@@ -136,14 +144,6 @@ internal class EmbeddedRuntime(private val context: Context) {
             }
         })
         dnsCallbackRegistered = true
-    }
-
-    private suspend fun existingBridgeIsReady(backend: RuntimeBackend): Boolean = try {
-        backend.capabilities().runtimeMode == RuntimeMode.STANDALONE_RND
-    } catch (failure: CancellationException) {
-        throw failure
-    } catch (_: Exception) {
-        false
     }
 
     private fun preparePayload(nativeDir: File): File {

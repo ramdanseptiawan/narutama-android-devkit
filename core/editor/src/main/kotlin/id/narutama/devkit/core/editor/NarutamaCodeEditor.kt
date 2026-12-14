@@ -78,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -432,7 +433,10 @@ fun NarutamaCodeEditor(
                     )
                 }
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     IconButton(
                         onClick = {
                             history.undo()?.let { prev ->
@@ -441,9 +445,10 @@ fun NarutamaCodeEditor(
                                 onContentChange(prev)
                             }
                         },
-                        enabled = !isReadOnly && history.canUndo
+                        enabled = !isReadOnly && history.canUndo,
+                        modifier = Modifier.size(34.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo edit")
+                        Icon(NarutamaIcons.Undo, contentDescription = "Undo edit", modifier = Modifier.size(17.dp))
                     }
                     IconButton(
                         onClick = {
@@ -453,14 +458,18 @@ fun NarutamaCodeEditor(
                                 onContentChange(next)
                             }
                         },
-                        enabled = !isReadOnly && history.canRedo
+                        enabled = !isReadOnly && history.canRedo,
+                        modifier = Modifier.size(34.dp)
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo edit")
+                        Icon(NarutamaIcons.Redo, contentDescription = "Redo edit", modifier = Modifier.size(17.dp))
                     }
                     if (outlineSymbols.isNotEmpty()) {
                         Box {
-                            IconButton(onClick = { outlineMenuOpen = true }) {
-                                Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Code outline")
+                            IconButton(
+                                onClick = { outlineMenuOpen = true },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(NarutamaIcons.Outline, contentDescription = "Code outline", modifier = Modifier.size(17.dp))
                             }
                             DropdownMenu(expanded = outlineMenuOpen, onDismissRequest = { outlineMenuOpen = false }) {
                                 outlineSymbols.take(40).forEach { sym ->
@@ -480,23 +489,36 @@ fun NarutamaCodeEditor(
                             }
                         }
                     }
-                    IconButton(onClick = {
-                        goToLineInput = ""
-                        showGoToLineDialog = true
-                    }) {
-                        Icon(Icons.Default.Tag, contentDescription = "Go to line")
+                    IconButton(
+                        onClick = {
+                            goToLineInput = ""
+                            showGoToLineDialog = true
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(NarutamaIcons.GoToLine, contentDescription = "Go to line", modifier = Modifier.size(16.dp))
                     }
-                    IconButton(onClick = { showSearchBar = !showSearchBar }) {
-                        Icon(Icons.Default.Search, contentDescription = "Find and replace in file")
+                    IconButton(
+                        onClick = { showSearchBar = !showSearchBar },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            NarutamaIcons.SearchCommand,
+                            contentDescription = "Find and replace in file",
+                            tint = if (showSearchBar) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
                     }
+                    Spacer(Modifier.width(4.dp))
                     FilledTonalButton(
                         onClick = onSaveClick,
                         enabled = isDirty && !isReadOnly,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
                     ) {
-                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Save")
+                        Icon(NarutamaIcons.Save, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (isDirty) "Save ●" else "Save", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
@@ -516,7 +538,7 @@ fun NarutamaCodeEditor(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
+                    Icon(NarutamaIcons.AlertTriangle, contentDescription = null, tint = forge.amberWarning, modifier = Modifier.size(18.dp))
                     var requestedLineJump by remember(relativePath) { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(relativePath, requestedLineJump) {
@@ -633,14 +655,14 @@ fun NarutamaCodeEditor(
                             onClick = { searchCaseSensitive = !searchCaseSensitive },
                             label = { Text("Aa", style = MaterialTheme.typography.labelSmall) }
                         )
-                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex - 1) }) {
-                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match")
+                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex - 1) }, modifier = Modifier.size(32.dp)) {
+                            Icon(NarutamaIcons.ChevronUp, contentDescription = "Previous match", modifier = Modifier.size(16.dp))
                         }
-                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex + 1) }) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match")
+                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex + 1) }, modifier = Modifier.size(32.dp)) {
+                            Icon(NarutamaIcons.ChevronDown, contentDescription = "Next match", modifier = Modifier.size(16.dp))
                         }
-                        IconButton(onClick = { showSearchBar = false }) {
-                            Icon(Icons.Default.Close, contentDescription = "Close find bar")
+                        IconButton(onClick = { showSearchBar = false }, modifier = Modifier.size(32.dp)) {
+                            Icon(NarutamaIcons.Close, contentDescription = "Close find bar", modifier = Modifier.size(16.dp))
                         }
                     }
                     Row(

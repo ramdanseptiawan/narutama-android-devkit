@@ -1,5 +1,6 @@
 package id.narutama.devkit.feature.environment
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -8,22 +9,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.BuildCircle
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -36,6 +35,7 @@ import id.narutama.devkit.core.designsystem.CompatibilityBadge
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.HealthBadge
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.DoctorReport
@@ -98,33 +98,34 @@ fun EnvironmentScreen(
 
         // Doctor Probe Section
         item(span = { GridItemSpan(maxLineSpan) }) {
-            ForgeCard {
+            ForgeCard(accentBorder = forge.emeraldVerified.copy(alpha = 0.4f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.HealthAndSafety, contentDescription = null, tint = forge.emeraldVerified)
+                    Icon(NarutamaIcons.Doctor, contentDescription = null, tint = forge.emeraldVerified, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Executable Doctor Report", style = MaterialTheme.typography.titleMedium)
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = onRunDoctor) {
+                    Button(onClick = onRunDoctor, shape = RoundedCornerShape(8.dp)) {
                         Text("Run Doctor Probe", maxLines = 1)
                     }
                     if (doctorReport != null) {
                         OutlinedButton(
+                            shape = RoundedCornerShape(8.dp),
                             onClick = {
                                 val exported = buildString {
                                     appendLine("# Narutama Sanitized Doctor Report")
                                     appendLine("Mode: ${doctorReport.runtimeMode.label}")
                                     appendLine("ABI: ${doctorReport.hostAbi} | API: ${doctorReport.androidApiLevel}")
                                     doctorReport.checks.forEach { ch ->
-                                        appendLine("- [${ch.status}] ${ch.componentName}: ${ch.detectedVersion} — ${ch.sanitizedMessage}")
+                                        appendLine("- [${ch.status}] ${ch.componentName}: ${ch.detectedVersion} - ${ch.sanitizedMessage}")
                                     }
                                 }
                                 clipboard.setText(AnnotatedString(SecretRedactor.redact(exported)))
                                 onCopiedDoctorReport()
                             }
                         ) {
-                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(NarutamaIcons.Copy, contentDescription = null, modifier = Modifier.size(15.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("Copy Redacted", maxLines = 1)
                         }
@@ -133,27 +134,36 @@ fun EnvironmentScreen(
 
                 Spacer(Modifier.height(10.dp))
                 doctorReport?.checks?.forEach { check ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        color = forge.panelBg,
+                        border = BorderStroke(1.dp, forge.hairlineBorder),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(check.componentName, style = MaterialTheme.typography.labelLarge)
-                            Text(
-                                "${check.commandProbed} → ${check.detectedVersion ?: "n/a"}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = forge.cyanFocus
-                            )
-                            Text(check.sanitizedMessage, style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
-                            check.remediation?.let { rem ->
-                                Text("Fix: $rem", style = MaterialTheme.typography.bodySmall, color = forge.amberWarning)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(check.componentName, style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    "${check.commandProbed} -> ${check.detectedVersion ?: "n/a"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.cyanFocus
+                                )
+                                Text(check.sanitizedMessage, style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
+                                check.remediation?.let { rem ->
+                                    Text("Fix: $rem", style = MaterialTheme.typography.bodySmall, color = forge.amberWarning)
+                                }
                             }
+                            Spacer(Modifier.width(8.dp))
+                            HealthBadge(status = check.status)
                         }
-                        Spacer(Modifier.width(8.dp))
-                        HealthBadge(status = check.status)
                     }
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(6.dp))
                 }
             }
         }
@@ -218,12 +228,13 @@ fun EnvironmentScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 FilledTonalButton(
+                    shape = RoundedCornerShape(8.dp),
                     onClick = { onInstallOrRepairComponent(comp.id) }
                 ) {
                     Icon(
-                        if (comp.state == InstallerState.READY) Icons.Default.BuildCircle else Icons.Default.Download,
+                        if (comp.state == InstallerState.READY) NarutamaIcons.Build else NarutamaIcons.CloneRepo,
                         contentDescription = null,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(15.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(if (comp.state == InstallerState.READY) "Verify / Repair" else "Approve & Install")

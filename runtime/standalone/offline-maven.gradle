@@ -1,0 +1,48 @@
+def localDirs = [
+    System.getenv('NARUTAMA_LOCAL_MAVEN_CACHE'),
+    System.getenv('NARUTAMA_MAVEN_REPO'),
+].findAll { it != null && !it.trim().isEmpty() }
+ .collect { new File(it) }
+ .findAll { it.isDirectory() }
+
+if (!localDirs.isEmpty()) {
+    def prependLocalRepos = { repos ->
+        localDirs.reverseEach { dir ->
+            def repo = repos.maven {
+                url = dir.toURI()
+                metadataSources {
+                    gradleMetadata()
+                    mavenPom()
+                    artifact()
+                }
+            }
+            repos.remove(repo)
+            repos.addFirst(repo)
+        }
+    }
+
+    gradle.settingsEvaluated { settings ->
+        try {
+            prependLocalRepos(settings.pluginManagement.repositories)
+        } catch (Exception ignored) {}
+        try {
+            prependLocalRepos(settings.dependencyResolutionManagement.repositories)
+        } catch (Exception ignored) {}
+    }
+
+    gradle.beforeProject { project ->
+        try {
+            prependLocalRepos(project.buildscript.repositories)
+        } catch (Exception ignored) {}
+    }
+
+    gradle.projectsEvaluated {
+        gradle.rootProject.allprojects { project ->
+            try {
+                if (!project.repositories.isEmpty()) {
+                    prependLocalRepos(project.repositories)
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+}

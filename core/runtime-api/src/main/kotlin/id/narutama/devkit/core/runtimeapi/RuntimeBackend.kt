@@ -63,6 +63,7 @@ interface RuntimeBackend {
     ): PairingEnrollment
     suspend fun revokeBridgePairing()
     suspend fun doctor(): DoctorReport
+    suspend fun clearCaches(): Long = 0L
 
     // Toolchain & Environment
     suspend fun listProfiles(): List<ToolchainProfile>

@@ -1,5 +1,6 @@
 package id.narutama.devkit.feature.settings
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -9,17 +10,29 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
@@ -43,9 +56,11 @@ fun SettingsScreen(
     onSetUseGradleDaemon: (Boolean) -> Unit = {},
     onSetLocalAnalyticsOptIn: (Boolean) -> Unit,
     onExportDiagnostics: () -> Unit = {},
+    onClearAllCaches: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
 
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 330.dp),
@@ -65,18 +80,50 @@ fun SettingsScreen(
             }
         }
 
-        // Appearance & Theme
+        // Appearance & Theme (Visual Swatch Cards)
         item {
             ForgeCard {
                 Text("IDE Theme & Contrast", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     DevKitThemeMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = preferences.themeMode == mode,
+                        val selected = preferences.themeMode == mode
+                        val (swatchBg, swatchFg, shortLabel) = when (mode) {
+                            DevKitThemeMode.OBSIDIAN_DARK -> Triple(Color(0xFF0A0D12), Color(0xFF38BDF8), "Obsidian")
+                            DevKitThemeMode.AMOLED_BLACK -> Triple(Color(0xFF000000), Color(0xFFE8EEF8), "AMOLED")
+                            DevKitThemeMode.STUDIO_LIGHT -> Triple(Color(0xFFF4F6FA), Color(0xFF0F172A), "Daylight")
+                        }
+                        Surface(
                             onClick = { onSelectTheme(mode) },
-                            label = { Text(mode.label) }
-                        )
+                            shape = RoundedCornerShape(10.dp),
+                            color = swatchBg,
+                            border = BorderStroke(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) forge.cyanFocus else forge.hairlineBorder
+                            ),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(
+                                    text = shortLabel,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = swatchFg,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = if (selected) "Active" else "Select",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) forge.cyanFocus else forge.mutedText
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -110,7 +157,14 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Use cached dependencies only", modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Strict offline mode (cached only)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "Default is Offline-First: builds from local cache first and auto-downloads only missing libraries.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = forge.mutedText
+                        )
+                    }
                     Switch(checked = preferences.buildOffline, onCheckedChange = onSetBuildOffline)
                 }
                 Row(
@@ -259,6 +313,27 @@ fun SettingsScreen(
             }
         }
 
+        // Storage & Build Caches
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            ForgeCard {
+                Text("Storage & Build Caches", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Clear downloaded Gradle dependencies, cached wrappers, local Maven cache, temporary build files, and old toolchain versions to free device storage. Your projects and Git repositories are untouched.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = forge.mutedText
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { showClearCacheConfirm = true },
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = forge.amberWarning),
+                    border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.55f))
+                ) {
+                    Text("Clear All Build Caches")
+                }
+            }
+        }
+
         // Privacy, Security & Open-Source Licensing
         item(span = { GridItemSpan(maxLineSpan) }) {
             ForgeCard {
@@ -289,10 +364,37 @@ fun SettingsScreen(
                     color = forge.mutedText
                 )
                 Spacer(Modifier.height(10.dp))
-                androidx.compose.material3.OutlinedButton(onClick = onExportDiagnostics) {
+                OutlinedButton(onClick = onExportDiagnostics) {
                     Text("Export Sanitized Diagnostics")
                 }
             }
         }
+    }
+
+    if (showClearCacheConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearCacheConfirm = false },
+            title = { Text("Clear all build caches?") },
+            text = {
+                Text(
+                    "This deletes Gradle dependency/wrapper caches, local Maven cache, temporary build files, and unused older toolchain versions. Your projects and source code will not be affected, and Offline-First mode will automatically re-cache needed libraries on the next online build."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearCacheConfirm = false
+                        onClearAllCaches()
+                    }
+                ) {
+                    Text("Clear Cache", color = forge.amberWarning)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCacheConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

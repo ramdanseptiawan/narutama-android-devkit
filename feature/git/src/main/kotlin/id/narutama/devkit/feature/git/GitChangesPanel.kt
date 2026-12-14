@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.GitBranchesInfo
@@ -194,7 +195,7 @@ fun GitChangesPanel(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(Icons.Default.AccountTree, contentDescription = null, tint = forge.violetGit, modifier = Modifier.size(14.dp))
+                                Icon(NarutamaIcons.GitBranch, contentDescription = null, tint = forge.violetGit, modifier = Modifier.size(14.dp))
                                 Text(
                                     text = gitBranches?.current ?: gitStatus?.branch ?: "main",
                                     style = MaterialTheme.typography.labelMedium,
@@ -216,7 +217,7 @@ fun GitChangesPanel(
                             }
                             DropdownMenuItem(
                                 text = { Text("+ New branch…") },
-                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                                leadingIcon = { Icon(NarutamaIcons.Plus, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                 onClick = {
                                     branchMenuOpen = false
                                     showCreateBranchDialog = true
@@ -233,15 +234,16 @@ fun GitChangesPanel(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { showHistory = !showHistory }) {
+                    IconButton(onClick = { showHistory = !showHistory }, modifier = Modifier.size(34.dp)) {
                         Icon(
-                            Icons.Default.History,
+                            NarutamaIcons.History,
                             contentDescription = "Toggle commit history",
-                            tint = if (showHistory) forge.cyanFocus else MaterialTheme.colorScheme.onSurface
+                            tint = if (showHistory) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(17.dp)
                         )
                     }
-                    IconButton(onClick = onRefreshGit) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Git status")
+                    IconButton(onClick = onRefreshGit, modifier = Modifier.size(34.dp)) {
+                        Icon(NarutamaIcons.Refresh, contentDescription = "Refresh Git status", modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -253,26 +255,29 @@ fun GitChangesPanel(
             ) {
                 FilledTonalButton(
                     enabled = changes.isNotEmpty(),
+                    shape = RoundedCornerShape(8.dp),
                     onClick = onStageAll,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(NarutamaIcons.StageAll, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Stage All")
                 }
                 OutlinedButton(
+                    shape = RoundedCornerShape(8.dp),
                     onClick = onPullGit,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(NarutamaIcons.CloneRepo, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Pull")
                 }
                 OutlinedButton(
+                    shape = RoundedCornerShape(8.dp),
                     onClick = onPushGit,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(NarutamaIcons.ExportSaf, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Push")
                 }
@@ -287,7 +292,7 @@ fun GitChangesPanel(
                         .padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
+                    Icon(NarutamaIcons.AlertTriangle, contentDescription = null, tint = forge.amberWarning, modifier = Modifier.size(17.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
                         "Gradle build scripts or wrapper files were modified. Review the diff before running a build.",
@@ -403,10 +408,10 @@ fun GitChangesPanel(
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Icon(
-                                            Icons.Default.Restore,
+                                            NarutamaIcons.Discard,
                                             contentDescription = "Discard ${change.relativePath}",
                                             tint = forge.coralError,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(15.dp)
                                         )
                                     }
                                 }

@@ -6,8 +6,8 @@ import id.narutama.devkit.core.filesystem.WorkspaceExportAndInstaller
 import id.narutama.devkit.core.model.RuntimeMode
 import id.narutama.devkit.core.preferences.DevKitPreferencesRepository
 import id.narutama.devkit.core.runtimeapi.RuntimeBackend
-import id.narutama.devkit.core.runtimetermux.EmbeddedBridgeBackend
 import id.narutama.devkit.core.runtimetermux.DeviceTelemetryReader
+import id.narutama.devkit.core.runtimetermux.standalone.StandaloneRuntimeBackend
 import id.narutama.devkit.core.security.KeystorePairingVault
 
 class DevKitAppContainer(application: Application) {
@@ -20,18 +20,19 @@ class DevKitAppContainer(application: Application) {
     internal val projectStorage by lazy { ProjectStorage(application, this) }
     internal val openAiAgentSettings by lazy { OpenAiAgentSettings(application) }
 
-    private val embeddedBridgeBackend = EmbeddedBridgeBackend(
-        database = database,
-        pairingVault = pairingVault
-    )
+    private val standaloneBackend = StandaloneRuntimeBackend(database = database)
 
     private val embeddedRuntime = EmbeddedRuntime(application)
-    val runtimeBackend: RuntimeBackend = embeddedBridgeBackend
+    val runtimeBackend: RuntimeBackend = standaloneBackend
 
     suspend fun prepareRuntime() {
-        embeddedRuntime.ensureStarted(embeddedBridgeBackend)
+        if (!standaloneBackend.isInitialized()) {
+            standaloneBackend.initialize(embeddedRuntime.prepareRuntimeConfig())
+        }
         preferencesRepository.setRuntimeMode(RuntimeMode.STANDALONE_RND)
     }
+
+    suspend fun clearAppSideCaches(): Long = embeddedRuntime.clearAppSideCaches()
 }
 
 class NarutamaApplication : Application() {

@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
     const char *home = getenv("JAVA_HOME");
     if (!home) { fputs("Missing embedded JAVA_HOME\n", stderr); return 2; }
     char jvm_path[PATH_MAX], java_home[PATH_MAX + 32], class_path[PATH_MAX + 32];
-    char user_home[PATH_MAX + 32], java_temp[PATH_MAX + 32], *main_class = NULL;
+    char user_home[PATH_MAX + 32], java_temp[PATH_MAX + 32], max_heap_opt[64], *main_class = NULL;
     snprintf(jvm_path, sizeof(jvm_path), "%s/lib/server/libjvm.so", home);
     snprintf(java_home, sizeof(java_home), "-Djava.home=%s", home);
     snprintf(user_home, sizeof(user_home), "-Duser.home=%s", getenv("HOME") ? getenv("HOME") : home);
@@ -57,6 +57,24 @@ int main(int argc, char **argv) {
     CreateJavaVm create_vm = (CreateJavaVm) dlsym(library, "JNI_CreateJavaVM");
     if (!create_vm) { fprintf(stderr, "Finding JVM entry point: %s\n", dlerror()); return 4; }
 
+    int caller_has_xmx = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strncmp(argv[i], "-Xmx", 4)) { caller_has_xmx = 1; break; }
+        if (argv[i][0] != '-') break;
+    }
+    const char *env_xmx = getenv("NARUTAMA_JVM_XMX");
+    int valid_env_xmx = 0;
+    if (env_xmx && env_xmx[0] >= '1' && env_xmx[0] <= '9') {
+        size_t len = strlen(env_xmx);
+        if (len >= 2 && len <= 12 && (env_xmx[len - 1] == 'm' || env_xmx[len - 1] == 'M' || env_xmx[len - 1] == 'g' || env_xmx[len - 1] == 'G')) {
+            valid_env_xmx = 1;
+            for (size_t j = 0; j < len - 1; ++j) {
+                if (env_xmx[j] < '0' || env_xmx[j] > '9') { valid_env_xmx = 0; break; }
+            }
+        }
+    }
+    snprintf(max_heap_opt, sizeof(max_heap_opt), "-Xmx%s", valid_env_xmx ? env_xmx : "768m");
+
     JavaVMOption *options = calloc((size_t) argc + 16, sizeof(*options));
     if (!options) return 4;
     int count = 0, index = 1;
@@ -64,7 +82,9 @@ int main(int argc, char **argv) {
     options[count++].optionString = user_home;
     options[count++].optionString = java_temp;
     options[count++].optionString = "-Xms32m";
-    options[count++].optionString = "-Xmx768m";
+    if (!caller_has_xmx) {
+        options[count++].optionString = max_heap_opt;
+    }
     options[count++].optionString = "-Djava.awt.headless=true";
     options[count++].optionString = "-Djdk.lang.Process.launchMechanism=FORK";
     options[count++].optionString = "-Dorg.gradle.native=false";

@@ -56,16 +56,27 @@ def androidDriver = { File original ->
     result
 }
 
+def isSqliteJdbcJar = { File file ->
+    file.name ==~ /(?:jetified-)?sqlite-jdbc-3\.\d+(?:\.\d+)*\.jar/
+}
+
 gradle.projectsEvaluated {
     gradle.rootProject.allprojects { project ->
         project.tasks.withType(JavaCompile).configureEach { task ->
             def original = task.options.annotationProcessorPath
             if (original != null) {
                 task.options.annotationProcessorPath = project.files(project.providers.provider {
-                    original.files.collect {
-                        it.name in ['sqlite-jdbc-3.36.0.jar', 'jetified-sqlite-jdbc-3.36.0.jar'] ? androidDriver(it) : it
-                    }
+                    original.files.collect { isSqliteJdbcJar(it) ? androidDriver(it) : it }
                 })
+            }
+        }
+        project.tasks.configureEach { task ->
+            if (task.class.name.contains('KspTask') && task.hasProperty('processorClasspath')) {
+                try {
+                    def cp = task.processorClasspath
+                    def files = cp.files.collect { isSqliteJdbcJar(it) ? androidDriver(it) : it }
+                    cp.setFrom(files)
+                } catch (Exception ignored) {}
             }
         }
     }

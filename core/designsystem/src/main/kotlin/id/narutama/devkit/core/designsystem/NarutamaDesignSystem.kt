@@ -86,54 +86,55 @@ data class ForgeSemanticColors(
 
 val LocalForgeColors = staticCompositionLocalOf {
     ForgeSemanticColors(
-        canvasBg = Color(0xFF090C12),
-        panelBg = Color(0xFF10151F),
-        elevatedCardBg = Color(0xFF151C28),
-        codeGutterBg = Color(0xFF0C1018),
-        hairlineBorder = Color(0xFF232F44),
+        canvasBg = Color(0xFF0A0D12),
+        panelBg = Color(0xFF11161F),
+        elevatedCardBg = Color(0xFF161C27),
+        codeGutterBg = Color(0xFF080B10),
+        hairlineBorder = Color(0xFF222C3D),
         emeraldVerified = Color(0xFF10B981),
-        emeraldBg = Color(0xFF072B22),
+        emeraldBg = Color(0xFF0A2920),
         cyanFocus = Color(0xFF38BDF8),
-        cyanBg = Color(0xFF0B273A),
+        cyanBg = Color(0xFF0C283C),
         amberWarning = Color(0xFFF59E0B),
-        amberBg = Color(0xFF2E2007),
+        amberBg = Color(0xFF2B1E08),
         coralError = Color(0xFFF43F5E),
-        coralBg = Color(0xFF310E19),
+        coralBg = Color(0xFF2F0F19),
         violetGit = Color(0xFFA78BFA),
-        violetBg = Color(0xFF20163B),
-        mutedText = Color(0xFF8B9BB4)
+        violetBg = Color(0xFF1F1736),
+        mutedText = Color(0xFF8092AD)
     )
 }
 
 private val ObsidianDarkScheme = darkColorScheme(
     primary = Color(0xFF38BDF8),
     onPrimary = Color(0xFF04131D),
-    primaryContainer = Color(0xFF0C2D44),
+    primaryContainer = Color(0xFF0C283C),
     onPrimaryContainer = Color(0xFFBAE6FD),
     secondary = Color(0xFF10B981),
-    onSecondary = Color(0xFF022016),
-    secondaryContainer = Color(0xFF083428),
+    onSecondary = Color(0xFF021D14),
+    secondaryContainer = Color(0xFF0A2920),
     onSecondaryContainer = Color(0xFFA7F3D0),
     tertiary = Color(0xFFA78BFA),
-    background = Color(0xFF090C12),
-    onBackground = Color(0xFFE6EDF7),
-    surface = Color(0xFF10151F),
-    onSurface = Color(0xFFE6EDF7),
-    surfaceVariant = Color(0xFF171F2E),
-    onSurfaceVariant = Color(0xFF98A7C0),
-    surfaceContainer = Color(0xFF131926),
-    surfaceContainerHigh = Color(0xFF1A2233),
-    outline = Color(0xFF263349),
-    outlineVariant = Color(0xFF1C2637),
+    background = Color(0xFF0A0D12),
+    onBackground = Color(0xFFE8EEF8),
+    surface = Color(0xFF11161F),
+    onSurface = Color(0xFFE8EEF8),
+    surfaceVariant = Color(0xFF1D2534),
+    onSurfaceVariant = Color(0xFFB4C2D8),
+    surfaceContainer = Color(0xFF161C27),
+    surfaceContainerHigh = Color(0xFF1D2534),
+    outline = Color(0xFF33435C),
+    outlineVariant = Color(0xFF222C3D),
     error = Color(0xFFF43F5E),
-    onError = Color(0xFF28050C)
+    onError = Color(0xFFFFFFFF)
 )
 
 private val AmoledBlackScheme = ObsidianDarkScheme.copy(
     background = Color(0xFF000000),
-    surface = Color(0xFF080B10),
-    surfaceContainer = Color(0xFF0C1017),
-    surfaceVariant = Color(0xFF121824)
+    surface = Color(0xFF07090E),
+    surfaceContainer = Color(0xFF0D1118),
+    surfaceVariant = Color(0xFF141A24),
+    outlineVariant = Color(0xFF1B2330)
 )
 
 private val DaylightStudioScheme = lightColorScheme(
@@ -289,7 +290,7 @@ fun ForgeCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val forge = LocalForgeColors.current
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(12.dp)
     val baseModifier = if (onClick != null) {
         modifier.clip(shape).clickable(onClick = onClick)
     } else {
@@ -396,45 +397,56 @@ fun TelemetryStatusBar(
     onEnvironmentClick: () -> Unit = {}
 ) {
     val forge = LocalForgeColors.current
+    val isWarning = telemetry.isLowMemoryWarning || telemetry.isLowStorageWarning ||
+        !telemetry.thermalStatusLabel.equals("Nominal", ignoreCase = true) || !telemetry.isArm64Supported
+    val statusColor = if (isWarning) forge.amberWarning else forge.emeraldVerified
+    val bgColor = if (isWarning) forge.amberBg else forge.panelBg
+    val borderColor = if (isWarning) forge.amberWarning.copy(alpha = 0.45f) else forge.hairlineBorder
+    val availGb = String.format("%.1f", telemetry.availableRamMiB / 1024.0)
+    val totalGb = (telemetry.totalRamMiB / 1024).coerceAtLeast(1)
+    val freeGb = telemetry.freeStorageMiB / 1024
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onEnvironmentClick),
-        color = forge.panelBg,
-        border = BorderStroke(1.dp, forge.hairlineBorder),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
         shape = RoundedCornerShape(10.dp)
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
-                        .background(
-                            if (telemetry.isLowMemoryWarning || telemetry.isLowStorageWarning) forge.amberWarning
-                            else forge.emeraldVerified
-                        )
+                        .background(statusColor)
                 )
                 Text(
-                    text = "${telemetry.hostAbi} • RAM ${telemetry.availableRamMiB}/${telemetry.totalRamMiB} MiB • Disk ${telemetry.freeStorageMiB / 1024} GiB free • ${telemetry.thermalStatusLabel}",
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    text = runtimeMode.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = statusColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Spacer(Modifier.width(8.dp))
-            RuntimeModeBadge(mode = runtimeMode)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "RAM $availGb/${totalGb} GB · ${freeGb} GB · ${telemetry.thermalStatusLabel}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

@@ -45,12 +45,13 @@ data class DevKitPreferences(
         processorCount: Int = Runtime.getRuntime().availableProcessors()
     ): BuildOptions {
         val cachedOnly = offline || buildOffline
-        if (lowResourceMode) return BuildOptions(1024, 1, cachedOnly, lowResourceProfile = true, jdkMajor = gradleJdkMajor, useGradleDaemon = false)
-        if (!extremeResourceMode) return BuildOptions(gradleMaxHeapMiB, gradleMaxWorkers, cachedOnly, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
+        val offlineFirst = !cachedOnly
+        if (lowResourceMode) return BuildOptions(1024, 1, cachedOnly, offlineFirst = offlineFirst, lowResourceProfile = true, jdkMajor = gradleJdkMajor, useGradleDaemon = false)
+        if (!extremeResourceMode) return BuildOptions(gradleMaxHeapMiB, gradleMaxWorkers, cachedOnly, offlineFirst = offlineFirst, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
 
         val headroomMiB = maxOf(1024L, availableRamMiB / 6)
         val maxHeapMiB = (availableRamMiB - headroomMiB).coerceIn(512L, Int.MAX_VALUE.toLong()).toInt()
-        return BuildOptions(maxHeapMiB, processorCount.coerceAtLeast(1), cachedOnly, parallelProjects = true, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
+        return BuildOptions(maxHeapMiB, processorCount.coerceAtLeast(1), cachedOnly, offlineFirst = offlineFirst, parallelProjects = true, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
     }
 }
 
