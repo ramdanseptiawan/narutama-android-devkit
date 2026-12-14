@@ -62,8 +62,9 @@ def package(args):
         add_archive(payload, data / "runtime-data.zip", "jdk")
         add_archive(payload, data / "gradle-data.zip", "gradle")
         add_archive(payload, data / "sdk-data.zip", "sdk")
-        if args.seed_maven:
-            add_archive(payload, data / "android-maven-data.zip", "maven")
+        maven_archive = data / "android-maven-data.zip"
+        if args.seed_maven and maven_archive.is_file():
+            add_archive(payload, maven_archive, "maven")
         payload.write(Path(__file__).resolve().parents[1] / "bridge/devkitd.py", "devkitd.py")
         payload.write(Path(__file__).resolve().parents[1] / "bridge/openai_agent.py", "openai_agent.py")
         if args.sqlite_jdbc_android:
@@ -157,7 +158,8 @@ def main():
                         help="Verified Android ARM64 libsqlitejdbc.so for SQLite JDBC 3.36.0, with its LICENSE beside it.")
     parser.add_argument("--java-trust-store", type=Path)
     parser.add_argument("--native-overrides", type=Path, help="Validated replacement ELF files named as they are in the APK.")
-    parser.add_argument("--seed-maven", action="store_true")
+    parser.add_argument("--seed-maven", action=argparse.BooleanOptionalAction, default=True,
+                        help="Pre-seed local offline Maven repository when android-maven-data.zip is present (default: enabled).")
     parser.add_argument("--output", required=True, type=Path)
     package(parser.parse_args())
 

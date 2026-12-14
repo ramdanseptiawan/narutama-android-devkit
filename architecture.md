@@ -2,6 +2,8 @@
 
 > Local Android builds and multi-provider AI terminals on unrooted Android ARM64.
 
+> Implementation update. The APK requires the embedded ARM64 toolchain and starts its bridge automatically. The external Termux Companion and Sandbox descriptions below are historical.
+
 | Metadata | Value |
 |---|---|
 | Version | 1.0 draft |

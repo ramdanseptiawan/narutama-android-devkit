@@ -405,10 +405,35 @@ class NarutamaDatabase(
             put("project_id", draft.projectId)
             put("relative_path", draft.relativePath)
             put("base_revision", draft.baseRevision)
-            put("draft_content", draft.draftContent.take(512 * 1024)) // Bounded 512 KiB recovery draft
+            put("draft_content", draft.draftContent)
             put("updated_at", draft.updatedAtEpochMs)
         }
         writableDatabase.insertWithOnConflict("editor_drafts", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    suspend fun readEditorDraft(projectId: String, relativePath: String): EditorDraftRecord? = withContext(ioDispatcher) {
+        val args = arrayOf(projectId, relativePath)
+        val db = readableDatabase
+        val key = db.rawQuery(
+            "SELECT id, base_revision, updated_at, length(CAST(draft_content AS BLOB)) FROM editor_drafts " +
+                "WHERE project_id = ? AND relative_path = ?",
+            args
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@withContext null
+            EditorDraftRecord(cursor.getString(0), projectId, relativePath, cursor.getString(1), "", cursor.getLong(2)) to
+                cursor.getInt(3)
+        }
+        val content = java.io.ByteArrayOutputStream().apply {
+            // Keep each cursor row within CursorWindow limits even for a large edited file.
+            for (start in 1..key.second step 131_072) {
+                db.rawQuery(
+                    "SELECT substr(CAST(draft_content AS BLOB), ?, 131072) FROM editor_drafts " +
+                        "WHERE project_id = ? AND relative_path = ?",
+                    arrayOf(start.toString(), *args)
+                ).use { cursor -> if (cursor.moveToFirst()) write(cursor.getBlob(0)) }
+            }
+        }.toByteArray().toString(Charsets.UTF_8)
+        key.first.copy(draftContent = content)
     }
 
     suspend fun clearEditorDraft(projectId: String, relativePath: String) = withContext(ioDispatcher) {

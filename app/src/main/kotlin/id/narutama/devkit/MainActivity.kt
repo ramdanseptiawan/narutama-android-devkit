@@ -9,19 +9,24 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.systemBars
@@ -33,7 +38,15 @@ import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -46,6 +59,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -64,17 +78,15 @@ import id.narutama.devkit.core.model.CompatibilityStatus
 import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.RuntimeMode
-import id.narutama.devkit.core.model.StandaloneGateCheck
 import id.narutama.devkit.core.model.ToolchainProfile
 import id.narutama.devkit.core.model.TrustState
-import id.narutama.devkit.core.runtimetermux.TermuxCompanionLauncher
 import id.narutama.devkit.feature.agents.AgentsManagerScreen
 import id.narutama.devkit.feature.environment.EnvironmentScreen
 import id.narutama.devkit.feature.home.HomeDashboardScreen
-import id.narutama.devkit.feature.onboarding.OnboardingWizardScreen
 import id.narutama.devkit.feature.projects.ProjectsScreen
 import id.narutama.devkit.feature.settings.SettingsScreen
 import id.narutama.devkit.feature.workspace.AdaptiveIdeWorkspaceScreen
+import id.narutama.devkit.feature.workspace.WorkspacePhoneTab
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -151,17 +163,6 @@ class MainActivity : ComponentActivity() {
         setContent {
             val uiState by vm.uiState.collectAsStateWithLifecycle()
 
-            LaunchedEffect(intent) {
-                val cert = intent?.getStringExtra("narutama.prefill_cert_sha256").orEmpty()
-                val secret = intent?.getStringExtra("narutama.prefill_secret").orEmpty()
-                val ep = intent?.getStringExtra("narutama.prefill_endpoint").orEmpty()
-                if (cert.isNotBlank() && secret.isNotBlank()) {
-                    vm.applyPairingPrefill(ep, cert, secret)
-                    intent?.removeExtra("narutama.prefill_cert_sha256")
-                    intent?.removeExtra("narutama.prefill_secret")
-                }
-            }
-
             LaunchedEffect(Unit) {
                 vm.platformIntents.collect { intent ->
                     runCatching { startActivity(intent) }
@@ -189,7 +190,6 @@ class MainActivity : ComponentActivity() {
 }
 
 private fun TopLevelDestination.icon(): ImageVector = when (this) {
-    TopLevelDestination.HOME -> Icons.Default.Dashboard
     TopLevelDestination.PROJECTS -> Icons.Default.FolderCopy
     TopLevelDestination.WORKSPACE -> Icons.Default.Code
     TopLevelDestination.AGENTS -> Icons.Default.SmartToy
@@ -218,8 +218,53 @@ fun NarutamaAdaptiveAppShell(
     }
     var signingTarget by remember { mutableStateOf<SigningTarget?>(null) }
 
+    BackHandler(enabled = uiState.currentDestination != TopLevelDestination.PROJECTS) {
+        vm.navigateTo(TopLevelDestination.PROJECTS)
+    }
+
     uiState.openAiAgentSetup?.let { setup ->
         OpenAiAgentSetupDialog(setup, vm::dismissOpenAiAgentSetup, vm::saveOpenAiAgentSetup)
+    }
+
+    uiState.pendingCloseTabPath?.let { path ->
+        AlertDialog(
+            onDismissRequest = vm::cancelCloseFileTab,
+            title = { Text("Close ${path.substringAfterLast('/')}?") },
+            text = { Text("This file has unsaved changes.") },
+            confirmButton = { TextButton(onClick = { vm.confirmCloseFileTab(save = true) }) { Text("Save and close") } },
+            dismissButton = {
+                androidx.compose.foundation.layout.Row {
+                    TextButton(onClick = vm::cancelCloseFileTab) { Text("Cancel") }
+                    TextButton(onClick = { vm.confirmCloseFileTab(save = false) }) { Text("Discard") }
+                }
+            }
+        )
+    }
+
+    uiState.diskVersionToReview?.let { file ->
+        AlertDialog(
+            onDismissRequest = vm::dismissDiskVersion,
+            title = { Text("Disk version of ${file.relativePath.substringAfterLast('/')}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("This file was modified externally on disk. Choose whether to save your draft as a separate copy or overwrite the disk version.")
+                    SelectionContainer {
+                        Text(file.content.ifEmpty { "Empty file" }, Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState()))
+                    }
+                }
+            },
+            confirmButton = {
+                androidx.compose.foundation.layout.Row {
+                    TextButton(onClick = vm::saveConflictDraftAsCopy, enabled = !file.isBinary && !file.isReadOnlyLargeFile) {
+                        Text("Save As Copy")
+                    }
+                    TextButton(onClick = vm::useReviewedDiskRevision, enabled = !file.isBinary && !file.isReadOnlyLargeFile) {
+                        Text("Overwrite Disk")
+                    }
+                }
+            },
+            dismissButton = { TextButton(onClick = vm::dismissDiskVersion) { Text("Cancel") } }
+        )
     }
 
     signingTarget?.let { target ->
@@ -234,24 +279,27 @@ fun NarutamaAdaptiveAppShell(
         )
     }
 
-    val importZipLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) vm.importSafZipUri(uri)
-    }
-
     val exportProjectZipLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         if (uri != null) vm.exportProjectZipToUri(uri)
     }
-
     val projectFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
         vm.saveProjectFolder(it)
     }
 
     val importProjectFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.importProjectFolder(uri)
+    }
+
+    val importProjectZipLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importProjectZip(uri)
+    }
+
+    val exportDiagnosticsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) vm.exportDiagnosticsToUri(uri)
     }
 
     val exportArtifactLauncher = rememberLauncherForActivityResult(
@@ -268,29 +316,23 @@ fun NarutamaAdaptiveAppShell(
         }
     }
 
-    if (uiState.showOnboardingOverlay) {
-        Scaffold(
-            contentWindowInsets = WindowInsets.safeDrawing,
-            snackbarHost = { SnackbarHost(snackbarHostState) }
-        ) { innerPadding ->
-            OnboardingWizardScreen(
-                telemetry = uiState.telemetry,
-                termuxInstalled = uiState.termuxInstalled,
-                runCommandGranted = uiState.runCommandGranted,
-                bootstrapScript = TermuxCompanionLauncher.AUDITED_BOOTSTRAP_SCRIPT,
-                doctorReport = uiState.doctorReport,
-                pairingStatusMessage = uiState.pairingMessage,
-                initialStep = uiState.onboardingInitialStep,
-                prefillEndpoint = uiState.prefillEndpoint,
-                prefillCertSha256 = uiState.prefillCertSha256,
-                prefillSecret = uiState.prefillSecret,
-                onLaunchTermuxApp = vm::openTermuxForegroundApp,
-                onStartBridgeViaIntent = vm::startTermuxBridgeService,
-                onPairTlsBridge = vm::pairTlsBridge,
-                onRunDoctor = vm::runDoctor,
-                onFinishOnboarding = vm::completeOnboarding,
-                modifier = Modifier.padding(innerPadding)
-            )
+    if (!uiState.isReady) {
+        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.Center) {
+            Column(
+                Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                val error = uiState.runtimeStartupError
+                if (error == null) {
+                    CircularProgressIndicator()
+                    Text("Starting Android build runtime…")
+                } else {
+                    Text("Android build runtime could not start")
+                    Text(error)
+                    Button(onClick = vm::startWorkspaceRuntime) { Text("Retry") }
+                }
+            }
         }
         return
     }
@@ -310,12 +352,12 @@ fun NarutamaAdaptiveAppShell(
         }
     ) {
         val layoutDir = LocalLayoutDirection.current
-        val sysBarPadding = WindowInsets.systemBars.asPaddingValues()
+        val sysBarPadding = WindowInsets.safeDrawing.asPaddingValues()
         val listContentPadding = PaddingValues(
             start = 16.dp + sysBarPadding.calculateStartPadding(layoutDir),
             top = 16.dp + sysBarPadding.calculateTopPadding(),
             end = 16.dp + sysBarPadding.calculateEndPadding(layoutDir),
-            bottom = 20.dp
+            bottom = 20.dp + sysBarPadding.calculateBottomPadding()
         )
 
         Scaffold(
@@ -328,56 +370,39 @@ fun NarutamaAdaptiveAppShell(
                     .padding(scaffoldPad)
             ) {
                 when (uiState.currentDestination) {
-                    TopLevelDestination.HOME -> HomeDashboardScreen(
-                        telemetry = uiState.telemetry,
-                        runtimeMode = uiState.preferences.runtimeMode,
-                        projects = uiState.projects,
-                        recentArtifacts = uiState.artifacts,
-                        doctorReport = uiState.doctorReport,
-                        standaloneChecks = uiState.standaloneChecks,
-                        contentPadding = listContentPadding,
-                        onOpenWorkspace = vm::openProjectInIde,
-                        onCreateProjectClick = { vm.navigateTo(TopLevelDestination.PROJECTS) },
-                        onCloneProjectClick = { vm.navigateTo(TopLevelDestination.PROJECTS) },
-                        onOpenAgentsClick = { vm.navigateTo(TopLevelDestination.AGENTS) },
-                        onOpenEnvironmentClick = { vm.navigateTo(TopLevelDestination.ENVIRONMENT) },
-                        onOpenOnboardingClick = { vm.setShowOnboarding(true) },
-                        embeddedRuntime = BuildConfig.EMBEDDED_RUNTIME,
-                        onQuickBuildProject = { proj ->
-                            vm.openProjectInIde(proj)
-                            vm.runBuildTask(id.narutama.devkit.core.model.BuildTask.ASSEMBLE_DEBUG, false, proj)
-                            requestBuildNotifications()
-                        }
-                    )
-
                     TopLevelDestination.PROJECTS -> ProjectsScreen(
                         projects = uiState.projects,
                         errorBanner = null,
                         cloneInProgress = uiState.cloneInProgress,
                         cloneError = uiState.cloneError,
+                        telemetry = uiState.telemetry,
+                        runtimeMode = uiState.activeRuntimeMode,
+                        lowResourceMode = uiState.preferences.lowResourceMode,
                         contentPadding = listContentPadding,
                         onCreateTemplate = vm::createTemplateProject,
                         onCloneHttps = vm::cloneHttpsProject,
                         onResetCloneError = vm::resetCloneError,
-                        onImportSafZipClick = {
-                            importZipLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
-                        },
                         onExportSanitizedZipClick = { proj ->
                             vm.prepareProjectZipExport(proj)
                             exportProjectZipLauncher.launch("${proj.displayName.lowercase().replace(' ', '-')}-sanitized.zip")
                         },
-                        onChooseProjectFolder = if (BuildConfig.EMBEDDED_RUNTIME) {
-                            { proj ->
-                                vm.prepareProjectFolder(proj)
-                                projectFolderLauncher.launch(null)
-                            }
-                        } else null,
-                        onImportProjectFolder = if (BuildConfig.EMBEDDED_RUNTIME) {
-                            { importProjectFolderLauncher.launch(null) }
-                        } else null,
-                        onOpenWorkspace = vm::openProjectInIde,
+                        onChooseProjectFolder = { project ->
+                            vm.prepareProjectFolder(project)
+                            projectFolderLauncher.launch(null)
+                        },
+                        onImportProjectFolder = { importProjectFolderLauncher.launch(null) },
+                        onImportProjectZip = { importProjectZipLauncher.launch(arrayOf("application/zip", "application/x-zip-compressed")) },
+                        onOpenWorkspace = { proj -> vm.openProjectInIde(proj) },
+                        onQuickBuildProject = { proj ->
+                            vm.openProjectInIde(proj, initialTab = WorkspacePhoneTab.BUILD)
+                            vm.runBuildTask(BuildTask.ASSEMBLE_DEBUG, uiState.preferences.buildOffline, proj)
+                            requestBuildNotifications()
+                        },
+                        onRenameProject = vm::renameProject,
                         onToggleTrust = vm::setProjectTrust,
-                        onDeleteProject = vm::deleteProject
+                        onDeleteProject = vm::deleteProject,
+                        onOpenEnvironmentClick = { vm.navigateTo(TopLevelDestination.ENVIRONMENT) },
+                        onEnableLowResourceMode = { vm.setLowResourceMode(true) }
                     )
 
                     TopLevelDestination.WORKSPACE -> AdaptiveIdeWorkspaceScreen(
@@ -395,7 +420,6 @@ fun NarutamaAdaptiveAppShell(
                         terminalFontSizeSp = uiState.preferences.terminalFontSizeSp,
                         showTerminalAccessoryBar = uiState.preferences.showTerminalAccessoryBar,
                         openAiAgentAvailable = uiState.agents.any { it.agentId == AgentId.OPENAI_COMPATIBLE },
-                        termuxInstalled = !BuildConfig.EMBEDDED_RUNTIME && uiState.termuxInstalled,
                         activeJob = uiState.activeJob,
                         buildProjectName = uiState.activeBuildProjectName,
                         buildModel = uiState.buildModel,
@@ -405,30 +429,45 @@ fun NarutamaAdaptiveAppShell(
                         artifacts = uiState.artifacts,
                         maxHeapMiB = buildOptions.maxHeapMiB,
                         workers = buildOptions.workers,
+                        buildOfflineMode = uiState.preferences.buildOffline,
+                        onToggleBuildOfflineMode = vm::setBuildOffline,
                         aiFixIterationsUsed = uiState.aiFixIterationsUsed,
                         gitStatus = uiState.gitStatus,
                         gitDiff = uiState.gitDiff,
+                        gitBranches = uiState.gitBranches,
+                        gitCommits = uiState.gitCommits,
+                        searchResults = uiState.searchResults,
+                        searchInProgress = uiState.searchInProgress,
+                        logcatLines = uiState.logcatLines,
+                        requestedTab = uiState.requestedWorkspaceTab,
+                        onRequestedTabConsumed = vm::consumeRequestedWorkspaceTab,
+                        onGoToProjects = { vm.navigateTo(TopLevelDestination.PROJECTS) },
                         onOpenFile = vm::openFileTab,
                         onCloseTab = vm::closeFileTab,
                         onEditTabContent = vm::editTabContent,
-                        onSaveActiveFile = { vm.saveActiveFile(forceOverwrite = false) },
+                        onSaveActiveFile = vm::saveActiveFile,
                         onReloadConflictFromDisk = vm::reloadTabFromDisk,
-                        onForceOverwriteConflict = { vm.saveActiveFile(forceOverwrite = true) },
+                        onReviewDiskConflict = vm::reviewDiskVersion,
                         onCreateNewFile = vm::createNewWorkspaceFile,
+                        onCreateNewFolder = vm::createNewWorkspaceFolder,
+                        onRenameFile = vm::renameWorkspaceFile,
                         onDeleteFile = vm::deleteWorkspaceFile,
+                        onSearchInFiles = vm::searchInFiles,
                         onGrantProjectTrust = {
                             uiState.activeProject?.let { vm.setProjectTrust(it, TrustState.TRUSTED_EXECUTION) }
                         },
                         onRunBuildTask = { task, offline ->
                             val project = uiState.activeProject
-                            if (BuildConfig.EMBEDDED_RUNTIME && task.isSignedGenerateTask &&
-                                project?.trustState == TrustState.TRUSTED_EXECUTION
-                            ) {
+                            if (task.isSignedGenerateTask && project?.trustState == TrustState.TRUSTED_EXECUTION) {
                                 signingTarget = SigningTarget(task, offline, project)
                             } else {
                                 vm.runBuildTask(task, offline)
                                 requestBuildNotifications()
                             }
+                        },
+                        onRunCustomGradleTask = { customTask, offline ->
+                            vm.runCustomGradleTask(customTask, offline)
+                            requestBuildNotifications()
                         },
                         onRunDebug = {
                             vm.runDebug()
@@ -438,53 +477,57 @@ fun NarutamaAdaptiveAppShell(
                         onCancelBuildJob = vm::cancelBuildJob,
                         onRemoveQueuedBuild = vm::removeQueuedBuild,
                         onSendRedactedDiagnosticToAi = vm::sendRedactedDiagnosticToAi,
+                        onStartAiForDiagnostic = vm::startAiForDiagnostic,
                         onInstallArtifactApk = vm::installArtifactApk,
                         onExportArtifactSaf = { art ->
                             vm.prepareArtifactSafExport(art)
                             exportArtifactLauncher.launch(art.fileName)
                         },
+                        onRefreshLogcat = vm::refreshLogcat,
+                        onClearLogcat = vm::clearLogcat,
                         onSelectTerminalSession = vm::selectTerminalSession,
                         onStartAgentSession = vm::startTerminalForAgent,
                         onStopTerminalSession = vm::stopTerminalSession,
                         onSendTerminalBytes = vm::sendTerminalBytes,
                         onResizeTerminalGrid = vm::resizeActiveTerminal,
-                        onOpenTermuxFallback = vm::openTermuxForegroundApp,
+                        onCopiedTerminalTranscript = { vm.notifyCopied("terminal transcript") },
                         onRefreshGit = vm::refreshGit,
                         onStageAllGit = vm::stageAllGit,
+                        onStageFileGit = vm::stageGitFile,
+                        onUnstageFileGit = vm::unstageGitFile,
+                        onDiscardFileGit = vm::discardGitFile,
                         onCommitGit = vm::commitGit,
+                        onCheckoutBranchGit = vm::checkoutGitBranch,
+                        onPullGit = vm::pullGit,
+                        onPushGit = vm::pushGit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .windowInsetsPadding(WindowInsets.systemBars)
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
                             .imePadding()
                     )
 
                     TopLevelDestination.AGENTS -> AgentsManagerScreen(
                         agents = uiState.agents,
                         activeProjectName = uiState.activeProject?.displayName,
-                        embeddedRuntime = BuildConfig.EMBEDDED_RUNTIME,
                         contentPadding = listContentPadding,
-                        onInstallAgent = vm::installAgent,
-                        onToggleAuthReady = vm::toggleAgentAuth,
                         onConfigureOpenAiAgent = vm::configureOpenAiAgent,
                         onLaunchAgentPty = { agentId ->
-                            vm.navigateTo(TopLevelDestination.WORKSPACE)
+                            uiState.activeProject?.let { vm.openProjectInIde(it, initialTab = WorkspacePhoneTab.TERMINAL) }
+                                ?: vm.navigateTo(TopLevelDestination.WORKSPACE)
                             vm.startTerminalForAgent(agentId)
                         }
                     )
 
                     TopLevelDestination.ENVIRONMENT -> EnvironmentScreen(
-                        runtimeMode = uiState.preferences.runtimeMode,
+                        runtimeMode = uiState.activeRuntimeMode,
                         profiles = uiState.profiles,
                         components = uiState.components,
                         doctorReport = uiState.doctorReport,
-                        pairedEndpoint = uiState.pairedEndpoint,
+                        runtimeReady = uiState.isReady,
                         contentPadding = listContentPadding,
-                        onSwitchRuntimeMode = vm::switchRuntimeMode,
                         onRunDoctor = vm::runDoctor,
                         onInstallOrRepairComponent = vm::installOrRepairComponent,
-                        onOpenPairingWizard = { vm.setShowOnboarding(true, initialStep = 2) },
-                        onRevokeBridgePairing = vm::revokeBridgePairing,
-                        embeddedRuntime = BuildConfig.EMBEDDED_RUNTIME
+                        onCopiedDoctorReport = { vm.notifyCopied("doctor report") }
                     )
 
                     TopLevelDestination.SETTINGS -> SettingsScreen(
@@ -500,9 +543,9 @@ fun NarutamaAdaptiveAppShell(
                         onSelectExtreme = vm::selectExtremeResourceMode,
                         onSelectGradleJdk = vm::selectGradleJdk,
                         onSetBuildOffline = vm::setBuildOffline,
+                        onSetUseGradleDaemon = vm::setUseGradleDaemon,
                         onSetLocalAnalyticsOptIn = vm::setLocalAnalytics,
-                        onRevokeAllPairings = vm::revokeBridgePairing,
-                        embeddedRuntime = BuildConfig.EMBEDDED_RUNTIME
+                        onExportDiagnostics = { exportDiagnosticsLauncher.launch("narutama-diagnostics.txt") }
                     )
                 }
             }
@@ -534,7 +577,7 @@ fun HomeDashboardFormFactorPreview() {
                 isLowMemoryWarning = false,
                 isLowStorageWarning = false
             ),
-            runtimeMode = RuntimeMode.COMPANION_NATIVE,
+            runtimeMode = RuntimeMode.SANDBOX_SIMULATION,
             projects = listOf(
                 Project(
                     id = "1",
@@ -551,28 +594,11 @@ fun HomeDashboardFormFactorPreview() {
             ),
             recentArtifacts = emptyList(),
             doctorReport = null,
-            standaloneChecks = listOf(
-                StandaloneGateCheck(
-                    id = "RND-01",
-                    title = "ARM64 Host ABI Compatibility",
-                    passed = true,
-                    statusBadge = "PASS (arm64-v8a)",
-                    technicalFinding = "64-bit ARMv8 ABI confirmed."
-                ),
-                StandaloneGateCheck(
-                    id = "RND-02",
-                    title = "Modern Target SDK W^X Exec Policy (API 29+)",
-                    passed = false,
-                    statusBadge = "COMPANION RETAINED",
-                    technicalFinding = "Android 10+ SELinux denies execve() in writable filesDir; Termux companion retained."
-                )
-            ),
             onOpenWorkspace = {},
             onCreateProjectClick = {},
             onCloneProjectClick = {},
             onOpenAgentsClick = {},
             onOpenEnvironmentClick = {},
-            onOpenOnboardingClick = {},
             onQuickBuildProject = {}
         )
     }

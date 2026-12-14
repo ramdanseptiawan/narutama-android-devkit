@@ -14,7 +14,6 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -41,9 +40,9 @@ fun SettingsScreen(
     onSelectExtreme: () -> Unit,
     onSelectGradleJdk: (Int?) -> Unit,
     onSetBuildOffline: (Boolean) -> Unit,
+    onSetUseGradleDaemon: (Boolean) -> Unit = {},
     onSetLocalAnalyticsOptIn: (Boolean) -> Unit,
-    onRevokeAllPairings: () -> Unit,
-    embeddedRuntime: Boolean = false,
+    onExportDiagnostics: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
@@ -69,7 +68,7 @@ fun SettingsScreen(
         // Appearance & Theme
         item {
             ForgeCard {
-                Text("IDE Theme & Contrast (SYS-02)", style = MaterialTheme.typography.titleMedium)
+                Text("IDE Theme & Contrast", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DevKitThemeMode.entries.forEach { mode ->
@@ -113,6 +112,25 @@ fun SettingsScreen(
                 ) {
                     Text("Use cached dependencies only", modifier = Modifier.weight(1f))
                     Switch(checked = preferences.buildOffline, onCheckedChange = onSetBuildOffline)
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Warm Gradle Daemon (Faster Repeat Builds)", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            "Recommended on 8+ GB RAM devices. Automatically disabled in Low-Resource Mode.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = forge.mutedText
+                        )
+                    }
+                    Switch(
+                        checked = preferences.useGradleDaemon && !preferences.lowResourceMode,
+                        enabled = !preferences.lowResourceMode,
+                        onCheckedChange = onSetUseGradleDaemon
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -171,6 +189,16 @@ fun SettingsScreen(
                     },
                     valueRange = 11f..22f
                 )
+                Text("Tab Indentation: ${preferences.editorTabSpaces} spaces", style = MaterialTheme.typography.bodySmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(2, 4).forEach { spaces ->
+                        FilterChip(
+                            selected = preferences.editorTabSpaces == spaces,
+                            onClick = { onUpdateEditor(preferences.editorFontSizeSp, spaces, preferences.editorWordWrap) },
+                            label = { Text("$spaces spaces") }
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -190,7 +218,7 @@ fun SettingsScreen(
         // Embedded PTY Terminal Settings
         item {
             ForgeCard {
-                Text("Embedded VT/ANSI Terminal (NFR-09)", style = MaterialTheme.typography.titleMedium)
+                Text("Embedded VT/ANSI Terminal", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 Text("Terminal Font Size: ${preferences.terminalFontSizeSp} sp", style = MaterialTheme.typography.bodySmall)
                 Slider(
@@ -219,13 +247,22 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = forge.mutedText
                 )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(2_000, 10_000, 25_000).forEach { cap ->
+                        FilterChip(
+                            selected = preferences.terminalScrollbackLines == cap,
+                            onClick = { onUpdateTerminal(preferences.terminalFontSizeSp, cap, preferences.showTerminalAccessoryBar) },
+                            label = { Text("${cap / 1000}k") }
+                        )
+                    }
+                }
             }
         }
 
         // Privacy, Security & Open-Source Licensing
         item(span = { GridItemSpan(maxLineSpan) }) {
             ForgeCard {
-                Text("Privacy, Credentials & Licensing (SEC-02 / ADR-008)", style = MaterialTheme.typography.titleMedium)
+                Text("Privacy, Credentials & Licensing", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -246,18 +283,15 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(10.dp))
-                if (!embeddedRuntime) {
-                    OutlinedButton(onClick = onRevokeAllPairings) {
-                        Text("Revoke Keystore Bridge Pairing Credentials")
-                    }
-                    Spacer(Modifier.height(10.dp))
-                }
                 Text(
-                    "Narutama, AndroidX, Material 3 and OkHttp use Apache 2.0." +
-                        if (embeddedRuntime) "" else " The Termux companion app uses GPLv3.",
+                    "Narutama, AndroidX, Material 3, OkHttp, and Kotlin stdlib use Apache 2.0. OpenJDK uses GPLv2 with Classpath Exception. Bundled CLI agents remain subject to their respective provider licenses.",
                     style = MaterialTheme.typography.bodySmall,
                     color = forge.mutedText
                 )
+                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.OutlinedButton(onClick = onExportDiagnostics) {
+                    Text("Export Sanitized Diagnostics")
+                }
             }
         }
     }

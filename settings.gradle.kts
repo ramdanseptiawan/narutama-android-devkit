@@ -36,7 +36,6 @@ include(":core:terminal")
 include(":core:designsystem")
 
 // Feature modules (architecture.md §5.2)
-include(":feature:onboarding")
 include(":feature:home")
 include(":feature:projects")
 include(":feature:workspace")

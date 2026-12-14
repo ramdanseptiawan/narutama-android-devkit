@@ -75,7 +75,16 @@ import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectBuildModel
 import id.narutama.devkit.core.model.QueuedBuild
 import id.narutama.devkit.core.model.RunTarget
+import id.narutama.devkit.core.model.TerminalId
+import id.narutama.devkit.core.model.TerminalSession
 import id.narutama.devkit.core.model.TrustState
+
+private data class DiagnosticPreview(val diagnostic: BuildDiagnostic, val job: JobId, val terminal: TerminalSession)
+
+private fun artifactLabel(artifact: Artifact): String = when {
+    artifact.signatureVerified -> "Signature verified"
+    else -> "Unsigned or unverified"
+}
 
 @Composable
 fun BuildCenterPanel(
@@ -87,33 +96,86 @@ fun BuildCenterPanel(
     queuedBuilds: List<QueuedBuild>,
     jobEvents: List<JobEvent>,
     artifacts: List<Artifact>,
+    diagnosticTerminal: TerminalSession?,
     maxHeapMiB: Int,
     workers: Int,
+    offlineMode: Boolean = false,
+    onToggleOfflineMode: (Boolean) -> Unit = {},
     aiFixIterationsUsed: Int,
     maxAiFixIterations: Int = 2,
     onRunTask: (BuildTask, Boolean) -> Unit,
+    onRunCustomTask: (String, Boolean) -> Unit = { _, _ -> },
     onSelectRunTarget: (RunTarget) -> Unit,
     onCancelJob: (JobId) -> Unit,
     onRemoveQueuedBuild: (String) -> Unit,
-    onSendRedactedDiagnosticToAi: (String) -> Unit,
+    onSendRedactedDiagnosticToAi: (JobId, TerminalId, String) -> Unit,
+    onStartAiForDiagnostic: () -> Unit = {},
     onInstallArtifactApk: (Artifact) -> Unit,
     onExportArtifactSaf: (Artifact) -> Unit,
+    logcatLines: List<String> = emptyList(),
+    onRefreshLogcat: () -> Unit = {},
+    onClearLogcat: () -> Unit = {},
     projectFiles: Set<String>,
     onOpenSource: (BuildLogLocation) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
     var selectedTask by remember { mutableStateOf(BuildTask.ASSEMBLE_DEBUG) }
-    var offlineMode by remember { mutableStateOf(false) }
     var generateMenuOpen by remember { mutableStateOf(false) }
     var queueMenuOpen by remember { mutableStateOf(false) }
     var targetsMenuOpen by remember(activeProject?.id) { mutableStateOf(false) }
     var showLogFilter by rememberSaveable { mutableStateOf(false) }
+    var showLogcat by rememberSaveable { mutableStateOf(false) }
+    var showCustomTaskDialog by remember { mutableStateOf(false) }
+    var customTaskInput by remember { mutableStateOf("lintDebug") }
     val isRunning = activeJob != null && !activeJob.status.isTerminal
-    var pendingAiPreviewDiagnostic by remember { mutableStateOf<BuildDiagnostic?>(null) }
+    var pendingAiPreviewDiagnostic by remember(activeProject?.id, activeJob?.id, diagnosticTerminal?.id) {
+        mutableStateOf<DiagnosticPreview?>(null)
+    }
+
+    if (showCustomTaskDialog) {
+        AlertDialog(
+            onDismissRequest = { showCustomTaskDialog = false },
+            title = { Text("Run Custom Gradle Task") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = customTaskInput,
+                        onValueChange = { customTaskInput = it },
+                        label = { Text("Gradle task (e.g. lintDebug, :app:dependencies)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("lintDebug", "assembleDebug", "testDebugUnitTest", ":app:dependencies").forEach { preset ->
+                            FilterChip(
+                                selected = customTaskInput == preset,
+                                onClick = { customTaskInput = preset },
+                                label = { Text(preset, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = customTaskInput.isNotBlank(),
+                    onClick = {
+                        val taskName = customTaskInput.trim()
+                        showCustomTaskDialog = false
+                        onRunCustomTask(taskName, offlineMode)
+                    }
+                ) { Text("Run Task") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showCustomTaskDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 
     // AI-10 Consent & Redacted Preview Modal (capped at max 2 iterations!)
-    pendingAiPreviewDiagnostic?.let { diag ->
+    pendingAiPreviewDiagnostic?.let { preview ->
+        val diag = preview.diagnostic
         val redactedPayload = remember(diag) {
             SecretRedactor.redact(
                 "Fix ${diag.category.name} in ${activeProject?.displayName ?: "project"}: ${diag.summary} | Excerpt: ${diag.matchedExcerpt}"
@@ -121,12 +183,11 @@ fun BuildCenterPanel(
         }
         AlertDialog(
             onDismissRequest = { pendingAiPreviewDiagnostic = null },
-            title = { Text("Send Redacted Build Diagnostic to AI PTY (AI-10)") },
+            title = { Text("Insert diagnostic in ${preview.terminal.agentId.displayName}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Preview sanitized diagnostic before sending to your active AI CLI session " +
-                            "(Auto-fix safety cap: ${aiFixIterationsUsed + 1}/$maxAiFixIterations):"
+                        "Review the redacted text below. It will be inserted as one line. Press Enter in the AI terminal to submit."
                     )
                     Surface(
                         color = forge.codeGutterBg,
@@ -145,11 +206,11 @@ fun BuildCenterPanel(
                 Button(
                     enabled = aiFixIterationsUsed < maxAiFixIterations,
                     onClick = {
-                        onSendRedactedDiagnosticToAi(redactedPayload)
+                        onSendRedactedDiagnosticToAi(preview.job, preview.terminal.id, redactedPayload)
                         pendingAiPreviewDiagnostic = null
                     }
                 ) {
-                    Text("Approve & Send to PTY")
+                    Text("Insert in AI terminal")
                 }
             },
             dismissButton = {
@@ -247,6 +308,18 @@ fun BuildCenterPanel(
                         label = { Text(task.gradleTask, style = MaterialTheme.typography.labelMedium) }
                     )
                 }
+                OutlinedButton(
+                    enabled = activeProject != null,
+                    onClick = { showCustomTaskDialog = true }
+                ) { Text("Custom Task") }
+                FilterChip(
+                    selected = showLogcat,
+                    onClick = {
+                        showLogcat = !showLogcat
+                        if (showLogcat) onRefreshLogcat()
+                    },
+                    label = { Text("Logcat") }
+                )
                 Box {
                     OutlinedButton(
                         enabled = activeProject != null,
@@ -297,7 +370,7 @@ fun BuildCenterPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Switch(checked = offlineMode, onCheckedChange = { offlineMode = it })
+                    Switch(checked = offlineMode, onCheckedChange = onToggleOfflineMode)
                     Spacer(Modifier.width(8.dp))
                     Text("--offline", style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont))
                 }
@@ -356,30 +429,50 @@ fun BuildCenterPanel(
                     color = forge.cyanFocus
                 )
                 Spacer(Modifier.height(8.dp))
+                val job = activeJob
+                val target = diagnosticTerminal?.takeIf { it.projectId == job?.projectId }
                 FilledTonalButton(
                     enabled = aiFixIterationsUsed < maxAiFixIterations,
-                    onClick = { pendingAiPreviewDiagnostic = diag }
+                    onClick = {
+                        if (target != null && job != null) {
+                            pendingAiPreviewDiagnostic = DiagnosticPreview(diag, job.id, target)
+                        } else {
+                            onStartAiForDiagnostic()
+                        }
+                    }
                 ) {
                     Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        if (aiFixIterationsUsed < maxAiFixIterations)
-                            "Send Redacted Error to AI Agent (${maxAiFixIterations - aiFixIterationsUsed} left)"
-                        else "Auto-Fix Cap Reached (Review Manually)"
+                        when {
+                            aiFixIterationsUsed >= maxAiFixIterations -> "Diagnostic limit reached"
+                            target == null -> "Start AI Session to Fix"
+                            else -> "Insert diagnostic in ${target.agentId.displayName}"
+                        }
                     )
                 }
             }
         }
 
-        BuildLogConsole(
-            jobEvents = jobEvents,
-            projectRootId = activeProject?.takeIf { it.id == activeJob?.projectId }?.relativeRootId,
-            projectFiles = projectFiles,
-            onOpenSource = onOpenSource,
-            showFilter = showLogFilter,
-            onToggleFilter = { showLogFilter = !showLogFilter },
-            modifier = Modifier.weight(1f)
-        )
+        if (showLogcat) {
+            LogcatConsole(
+                lines = logcatLines,
+                packageName = activeProject?.packageName.orEmpty(),
+                onRefresh = onRefreshLogcat,
+                onClear = onClearLogcat,
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            BuildLogConsole(
+                jobEvents = jobEvents,
+                projectRootId = activeProject?.takeIf { it.id == activeJob?.projectId }?.relativeRootId,
+                projectFiles = projectFiles,
+                onOpenSource = onOpenSource,
+                showFilter = showLogFilter,
+                onToggleFilter = { showLogFilter = !showLogFilter },
+                modifier = Modifier.weight(1f)
+            )
+        }
 
         // Verified Build Artifacts (BLD-06 / BLD-07)
         if (!showLogFilter && artifacts.isNotEmpty()) {
@@ -398,7 +491,7 @@ fun BuildCenterPanel(
                             color = forge.emeraldVerified
                         )
                         Text(
-                            text = "${latest.sizeBytes / 1024} KiB · ${latest.variant} · ${if (latest.signatureVerified) "Signature verified" else "Unsigned or unverified"}",
+                            text = "${latest.sizeBytes / 1024} KiB · ${latest.variant} · ${artifactLabel(latest)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = forge.mutedText
                         )
@@ -421,8 +514,7 @@ fun BuildCenterPanel(
                                 recent.forEach { artifact ->
                                     DropdownMenuItem(
                                         text = {
-                                            val signing = if (artifact.signatureVerified) "Signed" else "Unsigned or unverified"
-                                            Text("${artifact.fileName} · $signing")
+                                            Text("${artifact.fileName} · ${artifactLabel(artifact)}")
                                         },
                                         onClick = {
                                             selectedId = artifact.id
@@ -432,6 +524,89 @@ fun BuildCenterPanel(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogcatConsole(
+    lines: List<String>,
+    packageName: String,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val forge = LocalForgeColors.current
+    var errorsOnly by rememberSaveable { mutableStateOf(false) }
+    var tagFilter by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(lines, errorsOnly, tagFilter) {
+        lines.filter { line ->
+            val passErr = !errorsOnly || line.contains(" E/") || line.contains(" E ") || line.contains("FATAL") || line.contains("Exception")
+            val passTag = tagFilter.isBlank() || line.contains(tagFilter.trim(), ignoreCase = true)
+            passErr && passTag
+        }
+    }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = if (packageName.isNotBlank()) "Logcat · $packageName" else "Logcat",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.weight(1f)
+            )
+            FilterChip(
+                selected = errorsOnly,
+                onClick = { errorsOnly = !errorsOnly },
+                label = { Text("Errors", style = MaterialTheme.typography.labelSmall) }
+            )
+            OutlinedButton(onClick = onRefresh, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                Text("Refresh")
+            }
+            OutlinedButton(onClick = onClear, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                Text("Clear")
+            }
+        }
+        OutlinedTextField(
+            value = tagFilter,
+            onValueChange = { tagFilter = it },
+            label = { Text("Filter logcat by tag or message") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Surface(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            color = forge.codeGutterBg,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, forge.hairlineBorder)
+        ) {
+            if (filtered.isEmpty()) {
+                Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        "No logcat entries yet. Run your app and tap Refresh.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = forge.mutedText
+                    )
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(filtered.size) { idx ->
+                        val line = filtered[idx]
+                        val color = when {
+                            line.contains(" E/") || line.contains(" E ") || line.contains("FATAL") -> forge.coralError
+                            line.contains(" W/") || line.contains(" W ") -> forge.amberWarning
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
+                        Text(line, color = color, fontFamily = NarutamaMonoFont, fontSize = 11.sp, lineHeight = 15.sp)
                     }
                 }
             }

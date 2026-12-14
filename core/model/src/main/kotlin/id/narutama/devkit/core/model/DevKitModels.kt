@@ -7,7 +7,7 @@ enum class RuntimeMode(val label: String) {
     COMPANION_NATIVE("Termux Native Companion"),
     COMPANION_PROOT("Termux + PRoot Compatibility"),
     SANDBOX_SIMULATION("Interactive Local Sandbox"),
-    STANDALONE_RND("Standalone Runtime (V1.0 R&D)")
+    STANDALONE_RND("Standalone Runtime")
 }
 
 @Serializable
@@ -133,13 +133,13 @@ enum class ProjectTemplate(
     KOTLIN_COMPOSE(
         id = "kotlin-compose-agp87",
         title = "Kotlin + Jetpack Compose",
-        subtitle = "Material 3, Edge-to-Edge, AGP 8.7.3, Gradle 8.9, API 35",
+        subtitle = "Material 3, Edge-to-Edge, AGP 9.0.1, Gradle 9.1, SDK 36",
         language = "Kotlin"
     ),
     JAVA_XML(
         id = "java-xml-agp87",
         title = "Java + Android Views (XML)",
-        subtitle = "AppCompat, ConstraintLayout, AGP 8.7.3, Gradle 8.9, API 35",
+        subtitle = "AppCompat, ConstraintLayout, AGP 9.0.1, Gradle 9.1, SDK 36",
         language = "Java"
     )
 }
@@ -213,7 +213,8 @@ enum class BuildTask(val gradleTask: String, val displayTitle: String, val isRel
     GENERATE_UNSIGNED_APK("assembleRelease", "APK", isReleaseTask = true),
     GENERATE_UNSIGNED_AAB("bundleRelease", "AAB", isReleaseTask = true),
     GENERATE_SIGNED_APK("assembleRelease", "Signed APK", isReleaseTask = true),
-    GENERATE_SIGNED_AAB("bundleRelease", "Signed AAB", isReleaseTask = true);
+    GENERATE_SIGNED_AAB("bundleRelease", "Signed AAB", isReleaseTask = true),
+    CUSTOM("custom", "Custom Gradle Task");
 
     val isGenerateTask: Boolean
         get() = this in setOf(GENERATE_UNSIGNED_APK, GENERATE_UNSIGNED_AAB, GENERATE_SIGNED_APK, GENERATE_SIGNED_AAB)
@@ -229,7 +230,8 @@ data class BuildOptions(
     val offline: Boolean = false,
     val lowResourceProfile: Boolean = false,
     val parallelProjects: Boolean = false,
-    val jdkMajor: Int? = null
+    val jdkMajor: Int? = null,
+    val useGradleDaemon: Boolean = false
 )
 
 @Serializable
@@ -249,7 +251,8 @@ data class BuildRequest(
     val options: BuildOptions = BuildOptions(),
     val idempotencyKey: String,
     val signing: BuildSigning? = null,
-    val variant: String? = null
+    val variant: String? = null,
+    val customTask: String? = null
 )
 
 @Serializable
@@ -496,7 +499,8 @@ data class GitStatus(
     val aheadCount: Int = 0,
     val behindCount: Int = 0,
     val changes: List<GitFileChange> = emptyList(),
-    val requiresTrustRevalidation: Boolean = false
+    val requiresTrustRevalidation: Boolean = false,
+    val commitHash: String? = null
 )
 
 @Serializable
@@ -513,6 +517,37 @@ data class GitDiff(
     val projectId: String,
     val hunks: List<GitDiffHunk>,
     val truncated: Boolean = false
+)
+
+@Serializable
+data class GitCommitSummary(
+    val hash: String,
+    val shortHash: String,
+    val author: String,
+    val dateIso: String,
+    val subject: String
+)
+
+@Serializable
+data class GitBranchesInfo(
+    val current: String,
+    val branches: List<String> = emptyList()
+)
+
+@Serializable
+data class ProjectSearchMatch(
+    val relativePath: String,
+    val line: Int,
+    val column: Int,
+    val preview: String
+)
+
+@Serializable
+data class SavedKeystoreProfile(
+    val id: String,
+    val displayName: String,
+    val alias: String,
+    val fileName: String
 )
 
 @Serializable

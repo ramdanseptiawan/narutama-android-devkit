@@ -9,6 +9,22 @@ from unittest.mock import AsyncMock, patch
 from devkitd import DevKitDaemon, atomic_json, missing_local_modules, model_fingerprint
 
 
+class EmbeddedProjectStartupTest(unittest.TestCase):
+    def test_first_launch_waits_for_a_user_project_and_preserves_it_on_restart(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        daemon = DevKitDaemon(home, 0, "test-cert", embedded=True)
+        self.addCleanup(daemon.artifact_cache.cleanup)
+        self.assertEqual(daemon.projects, {})
+
+        project = daemon._create_template_project(
+            "My App", "id.example.myapp", "java-xml-agp87", daemon.embedded_profile
+        )
+        self.assertTrue((home / project["relativeRootId"] / "app" / "build.gradle.kts").is_file())
+        restarted = DevKitDaemon(home, 0, "test-cert", embedded=True)
+        self.addCleanup(restarted.artifact_cache.cleanup)
+        self.assertEqual(list(restarted.projects), [project["id"]])
+
+
 class BuildRuntimeTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         home = self.enterContext(tempfile.TemporaryDirectory())

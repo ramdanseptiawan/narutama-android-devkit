@@ -19,13 +19,11 @@ import androidx.compose.material.icons.filled.BuildCircle
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.HealthAndSafety
-import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -52,14 +50,11 @@ fun EnvironmentScreen(
     profiles: List<ToolchainProfile>,
     components: List<InstalledComponent>,
     doctorReport: DoctorReport?,
-    pairedEndpoint: String?,
+    runtimeReady: Boolean,
     contentPadding: PaddingValues = PaddingValues(16.dp),
-    onSwitchRuntimeMode: (RuntimeMode) -> Unit,
     onRunDoctor: () -> Unit,
     onInstallOrRepairComponent: (String) -> Unit,
-    onOpenPairingWizard: () -> Unit,
-    onRevokeBridgePairing: () -> Unit,
-    embeddedRuntime: Boolean = false,
+    onCopiedDoctorReport: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
@@ -76,24 +71,12 @@ fun EnvironmentScreen(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Environment", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    if (embeddedRuntime) "Manage the build tools bundled with Narutama." else "Manage Android toolchains and check runtime health.",
+                    "Manage the build tools bundled with Narutama.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = forge.mutedText
                 )
-
-                if (!embeddedRuntime) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(RuntimeMode.SANDBOX_SIMULATION, RuntimeMode.COMPANION_NATIVE).forEach { mode ->
-                        FilterChip(
-                            selected = runtimeMode == mode,
-                            onClick = { onSwitchRuntimeMode(mode) },
-                            label = { Text(mode.label) }
-                        )
-                    }
-                }
             }
         }
-
-        // Runtime Bridge Connection Card
         item(span = { GridItemSpan(maxLineSpan) }) {
             ForgeCard(accentBorder = forge.cyanFocus.copy(alpha = 0.4f)) {
                 Row(
@@ -102,27 +85,12 @@ fun EnvironmentScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(if (embeddedRuntime) "Built-in runtime" else "Runtime connection", style = MaterialTheme.typography.titleMedium)
+                        Text("Built-in runtime", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = if (embeddedRuntime) {
-                                if (pairedEndpoint != null) "Ready to build on this device" else "Preparing the runtime"
-                            } else if (pairedEndpoint != null) "Paired Loopback TLS Bridge: $pairedEndpoint"
-                            else "Active Backend: ${runtimeMode.label}",
+                            text = if (!runtimeReady) "Preparing the built-in runtime" else runtimeMode.label,
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
                             color = forge.mutedText
                         )
-                    }
-                    if (!embeddedRuntime) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = onOpenPairingWizard) {
-                            Text("Pair Termux Bridge")
-                        }
-                        if (pairedEndpoint != null) {
-                            OutlinedButton(onClick = onRevokeBridgePairing) {
-                                Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Revoke")
-                            }
-                        }
                     }
                 }
             }
@@ -153,6 +121,7 @@ fun EnvironmentScreen(
                                     }
                                 }
                                 clipboard.setText(AnnotatedString(SecretRedactor.redact(exported)))
+                                onCopiedDoctorReport()
                             }
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -191,7 +160,7 @@ fun EnvironmentScreen(
 
         // Toolchain Profiles
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Text("Toolchain Compatibility Profiles (ENV-07)", style = MaterialTheme.typography.titleLarge)
+            Text("Toolchain Compatibility Profiles", style = MaterialTheme.typography.titleLarge)
         }
 
         items(profiles, key = { it.id }) { profile ->

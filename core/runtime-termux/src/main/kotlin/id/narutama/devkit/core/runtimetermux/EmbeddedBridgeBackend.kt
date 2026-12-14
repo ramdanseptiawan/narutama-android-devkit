@@ -14,6 +14,8 @@ import id.narutama.devkit.core.model.FileAction
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.FileRevision
 import id.narutama.devkit.core.model.FileSnapshot
+import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.InstalledComponent
@@ -23,6 +25,7 @@ import id.narutama.devkit.core.model.JobId
 import id.narutama.devkit.core.model.JobSnapshot
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectBuildModel
+import id.narutama.devkit.core.model.ProjectSearchMatch
 import id.narutama.devkit.core.model.ProjectTemplate
 import id.narutama.devkit.core.model.RuntimeCapabilities
 import id.narutama.devkit.core.model.TerminalId
@@ -59,7 +62,6 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import java.io.File
-import java.io.InputStream
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -67,14 +69,12 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Full-mode authenticated loopback pinned-TLS HTTP + WebSocket client talking to `devkitd`
- * running inside Termux on unrooted Android ARM64 (architecture.md §7.1, §7.2, §11.2).
+ * running inside the Standalone APK on unrooted Android ARM64.
  */
-class TermuxBridgeBackend(
+class EmbeddedBridgeBackend(
     private val database: NarutamaDatabase,
     private val pairingVault: KeystorePairingVault,
-    private val fallbackDelegate: SimulatedSandboxBackend?,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val embeddedRuntime: Boolean = false
 ) : RuntimeBackend {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -218,7 +218,6 @@ class TermuxBridgeBackend(
     }
 
     override suspend fun listProfiles(): List<ToolchainProfile> = withContext(ioDispatcher) {
-        if (!embeddedRuntime) return@withContext checkNotNull(fallbackDelegate).listProfiles()
         val (conn, token, client) = activeConnection()
         val req = Request.Builder().url("${conn.endpoint}/v1/tools/profiles").authorized(token).get().build()
         client.newCall(req).execute().use { resp ->
@@ -228,26 +227,17 @@ class TermuxBridgeBackend(
     }
 
     override suspend fun listComponents(): List<InstalledComponent> = withContext(ioDispatcher) {
-        runCatching {
-            val (conn, token, client) = activeConnection()
-            val req = Request.Builder().url("${conn.endpoint}/v1/tools").authorized(token).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                json.decodeFromString<List<InstalledComponent>>(resp.body?.string().orEmpty())
-            }
-        }.getOrElse {
-            if (embeddedRuntime) throw it
-            checkNotNull(fallbackDelegate).listComponents()
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder().url("${conn.endpoint}/v1/tools").authorized(token).get().build()
+        client.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) error("Runtime tools HTTP ${response.code}")
+            json.decodeFromString(response.body?.string().orEmpty())
         }
     }
 
-    override suspend fun installOrRepairComponent(componentId: String): InstalledComponent {
-        if (embeddedRuntime) {
-            return listComponents().firstOrNull { it.id == componentId && it.state == InstallerState.READY }
-                ?: error("Reinstall the bundled APK to repair a missing component.")
-        }
-        return checkNotNull(fallbackDelegate).installOrRepairComponent(componentId)
-    }
+    override suspend fun installOrRepairComponent(componentId: String): InstalledComponent =
+        listComponents().firstOrNull { it.id == componentId && it.state == InstallerState.READY }
+            ?: error("Reinstall the bundled APK to repair a missing component.")
 
     override suspend fun listProjects(): List<Project> = withContext(ioDispatcher) {
         val (conn, token, client) = activeConnection()
@@ -322,15 +312,7 @@ class TermuxBridgeBackend(
         }
     }
 
-    override suspend fun importZipProject(
-        displayName: String,
-        zipInputStream: InputStream,
-        profileId: String
-    ): Project = fallbackDelegate?.importZipProject(displayName, zipInputStream, profileId)
-        ?: error("ZIP import is unavailable in the built-in runtime. Clone a Git repository to open a workspace.")
-
     override suspend fun registerImportedFolder(projectId: String, folderName: String): Project = withContext(ioDispatcher) {
-        check(embeddedRuntime) { "Folder import requires the built-in runtime." }
         val (conn, token, client) = activeConnection()
         val body = json.encodeToString(mapOf("mode" to "FOLDER", "projectId" to projectId, "folderName" to folderName))
         val request = Request.Builder().url("${conn.endpoint}/v1/projects").authorized(token)
@@ -355,6 +337,39 @@ class TermuxBridgeBackend(
                 json.decodeFromString<Project>(resp.body?.string().orEmpty()).also { database.upsertProject(it) }
             }
         }
+
+    override suspend fun renameProject(projectId: String, displayName: String): Project =
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = json.encodeToString(mapOf("displayName" to displayName.trim()))
+            val req = Request.Builder()
+                .url("${conn.endpoint}/v1/projects/$projectId")
+                .authorized(token)
+                .patch(body.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Rename project HTTP ${resp.code}")
+                json.decodeFromString<Project>(resp.body?.string().orEmpty()).also { database.upsertProject(it) }
+            }
+        }
+
+    override suspend fun searchInFiles(
+        projectId: String,
+        query: String,
+        caseSensitive: Boolean
+    ): List<ProjectSearchMatch> = withContext(ioDispatcher) {
+        if (query.isEmpty()) return@withContext emptyList()
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/projects/$projectId/search?q=${enc(query)}&caseSensitive=$caseSensitive")
+            .authorized(token)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Search HTTP ${resp.code}")
+            json.decodeFromString(resp.body?.string().orEmpty())
+        }
+    }
 
     override suspend fun deleteProject(projectId: String, deleteCanonicalFiles: Boolean) {
         withContext(ioDispatcher) {
@@ -429,7 +444,6 @@ class TermuxBridgeBackend(
                 throw DevKitException.ConflictRevisionException(relativePath, expectedRevision, actualRev)
             }
             if (!resp.isSuccessful) throw IllegalStateException("Write file HTTP ${resp.code}")
-            database.clearEditorDraft(projectId, relativePath)
             json.decodeFromString(resp.body?.string().orEmpty())
         }
     }
@@ -488,9 +502,102 @@ class TermuxBridgeBackend(
             .post("{}".toRequestBody(jsonMedia))
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw IllegalStateException("Git stage HTTP ${resp.code}")
+            readGitMutationStatus(resp, "stage")
+        }
+    }
+
+    override suspend fun gitStageFile(projectId: String, relativePath: String): GitStatus =
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = json.encodeToString(mapOf("path" to relativePath))
+            val req = Request.Builder()
+                .url("${conn.endpoint}/v1/projects/$projectId/git/stage")
+                .authorized(token)
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "stage") }
+        }
+
+    override suspend fun gitUnstageFile(projectId: String, relativePath: String): GitStatus =
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = json.encodeToString(mapOf("path" to relativePath))
+            val req = Request.Builder()
+                .url("${conn.endpoint}/v1/projects/$projectId/git/unstage")
+                .authorized(token)
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "unstage") }
+        }
+
+    override suspend fun gitDiscardFile(projectId: String, relativePath: String): GitStatus =
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = json.encodeToString(mapOf("path" to relativePath))
+            val req = Request.Builder()
+                .url("${conn.endpoint}/v1/projects/$projectId/git/discard")
+                .authorized(token)
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "discard") }
+        }
+
+    override suspend fun gitBranches(projectId: String): GitBranchesInfo = withContext(ioDispatcher) {
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/projects/$projectId/git/branches")
+            .authorized(token)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Git branches HTTP ${resp.code}")
             json.decodeFromString(resp.body?.string().orEmpty())
         }
+    }
+
+    override suspend fun gitCheckoutBranch(projectId: String, branch: String, create: Boolean): GitStatus =
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = """{"branch":${json.encodeToString(branch)},"create":$create}"""
+            val req = Request.Builder()
+                .url("${conn.endpoint}/v1/projects/$projectId/git/checkout")
+                .authorized(token)
+                .post(body.toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "checkout") }
+        }
+
+    override suspend fun gitLog(projectId: String, limit: Int): List<GitCommitSummary> = withContext(ioDispatcher) {
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/projects/$projectId/git/log?limit=$limit")
+            .authorized(token)
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) error("Git log HTTP ${resp.code}")
+            json.decodeFromString(resp.body?.string().orEmpty())
+        }
+    }
+
+    override suspend fun gitPull(projectId: String): GitStatus = withContext(ioDispatcher) {
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/projects/$projectId/git/pull")
+            .authorized(token)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "pull") }
+    }
+
+    override suspend fun gitPush(projectId: String): GitStatus = withContext(ioDispatcher) {
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder()
+            .url("${conn.endpoint}/v1/projects/$projectId/git/push")
+            .authorized(token)
+            .post("{}".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp -> readGitMutationStatus(resp, "push") }
     }
 
     override suspend fun gitCommit(projectId: String, message: String): GitStatus =
@@ -503,10 +610,18 @@ class TermuxBridgeBackend(
                 .post(body.toRequestBody(jsonMedia))
                 .build()
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IllegalStateException("Git commit HTTP ${resp.code}")
-                json.decodeFromString(resp.body?.string().orEmpty())
+                readGitMutationStatus(resp, "commit")
             }
         }
+
+    private fun readGitMutationStatus(response: okhttp3.Response, action: String): GitStatus {
+        val body = response.body?.string().orEmpty()
+        if (response.isSuccessful) return json.decodeFromString(body)
+        val message = runCatching {
+            json.parseToJsonElement(body).jsonObject["message"]?.jsonPrimitive?.contentOrNull
+        }.getOrNull()
+        error(message ?: "Git $action HTTP ${response.code}")
+    }
 
     override suspend fun projectBuildModel(projectId: String): ProjectBuildModel? = withContext(ioDispatcher) {
         val (conn, token, client) = activeConnection()
@@ -636,21 +751,19 @@ class TermuxBridgeBackend(
         }
 
     override suspend fun listAgents(): List<AgentAdapterInfo> = withContext(ioDispatcher) {
-        runCatching {
-            val (conn, token, client) = activeConnection()
-            val req = Request.Builder().url("${conn.endpoint}/v1/agents").authorized(token).get().build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                json.decodeFromString<List<AgentAdapterInfo>>(resp.body?.string().orEmpty())
-            }
-        }.getOrElse { fallbackDelegate?.listAgents() ?: throw it }
+        val (conn, token, client) = activeConnection()
+        val req = Request.Builder().url("${conn.endpoint}/v1/agents").authorized(token).get().build()
+        client.newCall(req).execute().use { response ->
+            if (!response.isSuccessful) error("Agent inventory HTTP ${response.code}")
+            json.decodeFromString(response.body?.string().orEmpty())
+        }
     }
 
     override suspend fun installAgent(agentId: AgentId): AgentAdapterInfo =
-        fallbackDelegate?.installAgent(agentId) ?: error("This agent is not bundled with Narutama.")
+        error("This agent is not bundled with Narutama.")
+
     override suspend fun markAgentAuthenticated(agentId: AgentId, authenticated: Boolean): AgentAdapterInfo =
-        fallbackDelegate?.markAgentAuthenticated(agentId, authenticated)
-            ?: error("This agent does not support managed authentication in Narutama.")
+        error("This agent does not support managed authentication in Narutama.")
 
     override suspend fun listTerminalSessions(projectId: String?): List<TerminalSession> =
         withContext(ioDispatcher) {
@@ -675,6 +788,23 @@ class TermuxBridgeBackend(
             if (!resp.isSuccessful) throw IllegalStateException("Start terminal HTTP ${resp.code}: ${resp.body?.string()}")
             val map = json.decodeFromString<Map<String, String>>(resp.body?.string().orEmpty())
             TerminalId(map["sessionId"] ?: error("Missing sessionId"))
+        }
+    }
+
+    override suspend fun stageBuildDiagnostic(session: TerminalId, job: JobId, prompt: String) {
+        withContext(ioDispatcher) {
+            val (conn, token, client) = activeConnection()
+            val body = json.encodeToString(mapOf("jobId" to job.value, "prompt" to prompt))
+            val request = Request.Builder().url("${conn.endpoint}/v1/terminals/${session.value}/diagnostic")
+                .authorized(token).post(body.toRequestBody(jsonMedia)).build()
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val message = runCatching {
+                        json.parseToJsonElement(response.body?.string().orEmpty()).jsonObject["message"]?.jsonPrimitive?.contentOrNull
+                    }.getOrNull()
+                    error(message ?: "Could not insert the diagnostic (HTTP ${response.code}).")
+                }
+            }
         }
     }
 

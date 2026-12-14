@@ -4,6 +4,8 @@
 
 Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that enables developers to create, clone, edit, build, inspect Git diffs, and run real multi-provider AI coding CLIs (`agy` Google Antigravity, `codex`, `claude`, `opencode`, and POSIX `bash`) directly on unrooted Android ARM64 devices—from phone portrait mode up to full multi-pane Samsung DeX and tablets.
 
+The app opens **Projects**. Import an Android project folder, clone a Git repository, or create a new project from a template. The APK starts its bundled Python bridge automatically over pinned loopback TLS.
+
 ---
 
 ## Key Capabilities Delivered in v1.0
@@ -15,22 +17,16 @@ Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that 
 
 2. **Clean-Room Embedded VT100/ANSI PTY Terminal (`:core:terminal`)**
    - Independently implemented Apache-2.0 VT100/ANSI emulator (zero GPLv3 bundling conflict) supporting 16/256/TrueColor SGR, cursor positioning, `?1049h` alternate screen buffer for full-screen TUIs, stateful streaming UTF-8 chunk decoding, dynamic `TIOCSWINSZ` resize propagation, multiline paste confirmation, and **OSC 52 clipboard injection blocking**.
-   - Tactile mobile **Developer Accessory Bar** (`CTRL` latch, `ESC`, `TAB`, `^C`, `^D`, arrows, `/`, `-`, `Paste`) + honest foreground Termux fallback.
+   - Tactile mobile **Developer Accessory Bar** (`CTRL` latch, `ESC`, `TAB`, `^C`, `^D`, arrows, `/`, `-`, `Paste`).
 
 3. **Syntax-Highlighted Code Editor with 412 Conflict Protection (`:core:editor`)**
    - Supports **Kotlin, Java, XML, Gradle (`.kts`/`.gradle`/`.toml`), JSON, Markdown, and Shell** with synchronized line-number gutter, 80-step Undo/Redo history, Find & Replace, mobile symbol strip, 512 KiB bounded crash-recovery drafts, and conditional `If-Match` revision writes (`HTTP 412` external edit banner when an AI CLI modifies an open file).
 
 4. **Managed ARM64 Gradle Build Engine & 12-Category Diagnostic Classifier (`:feature:build`)**
-   - Certified baseline profile `agp87-api35-arm64` (JDK 17, Gradle 8.9, AGP 8.7.3, API 35, non-invasive `-Pandroid.aapt2FromMavenOverride`, `--no-daemon`, 2 GiB / 2-worker resource budget + 1 GiB Low-Resource profile).
+   - The bundled project profile uses JDK 17, Gradle 9.1, AGP 9.0.1, and Android SDK 36, with an ARM64 AAPT2 override.
    - Classifies build failures (`AAPT2_ABI`, `AAPT2_LINK`, `JDK_MISMATCH`, `SDK_MISSING`, `OUT_OF_MEMORY`, `STORAGE_FULL`, `DEPENDENCY_NETWORK`, `GRADLE_NATIVE`, `MANIFEST_MERGE`, `SIGNING`, `KOTLIN_COMPILE`, `UNKNOWN`) and supports **consented, secret-redacted AI error forwarding** capped at 2 iterations (`AI-10`).
    - SHA-256 verified APK staging & explicit Android Package Installer handoff via narrowly scoped `FileProvider`.
 
-5. **Companion Loopback Pinned-TLS Bridge (`runtime/bridge/cmd/devkitd`) + Interactive Local Sandbox**
-   - Go daemon binding strictly to `127.0.0.1:<port>` with TLS 1.3 self-signed ECDSA P-256 cert pinning, 5-minute single-use pairing secret, Android Keystore AES-256-GCM token storage, browser `Origin` rejection, and descriptor-safe path confinement.
-   - Built-in **Interactive Local Sandbox** (`SANDBOX_SIMULATION`, clearly badged) allows testing templates, editing, 412 conflict resolution, Git diffs, build diagnostics, and interactive AI PTY workflows immediately on any Android device or emulator before pairing Termux.
-
-6. **V1.0 Standalone Runtime R&D Gate Evaluator (`:core:security`)**
-   - Live on-device technical and policy audit documenting Android 10+ (API 29+) SELinux `W^X` restrictions on writable `filesDir` and GPLv3/CLI redistribution rules—retaining the compliant, no-root Companion architecture per `prd.md` §6 V1.0 & `architecture.md` §19.
 
 ---
 
@@ -45,24 +41,23 @@ Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that 
 │   ├── database/                # SQLite WAL 10-table metadata store & startup job reconciliation
 │   ├── preferences/             # DataStore preferences (themes, resource budget, zero-telemetry default)
 │   ├── runtime-api/             # RuntimeBackend & duplex TerminalConnection interfaces
-│   ├── runtime-termux/          # TermuxCompanionLauncher, TermuxBridgeBackend, SimulatedSandboxBackend
+│   ├── runtime-termux/          # Embedded bridge client and device telemetry
 │   ├── filesystem/              # Sanitized SAF ZIP export & SHA-256 verified APK installer handoff
 │   ├── editor/                  # Multi-language syntax highlighter & conflict-aware Compose editor
 │   ├── terminal/                # Clean-room VT100/ANSI buffer & accessory bar renderer
 │   └── designsystem/            # Obsidian Forge theme, badges, telemetry bar & DeX split pane
 ├── feature/
-│   ├── onboarding/              # 4-step preflight, audited bootstrap review, TLS pairing & doctor gate
-│   ├── home/                    # Telemetry dashboard, quick actions, workspaces & V1.0 R&D report
-│   ├── projects/                # Template wizard, HTTPS clone guard, SAF ZIP import & Trust Gate
+│   ├── home/                    # Telemetry dashboard, quick actions, and workspaces
+│   ├── projects/                # Templates, HTTPS clone, folder import, and execution trust
 │   ├── workspace/               # Adaptive Phone tabs / Tablet & Samsung DeX multi-pane IDE
 │   ├── environment/             # Toolchain profiles, executable doctor & component provenance
 │   ├── build/                   # Managed Gradle console, diagnostic cards & verified artifacts
 │   ├── agents/                  # BYOA/BYOK AI CLI cards (agy, codex, claude, opencode, bash)
-│   ├── terminal/                # Multi-session PTY switcher & Termux foreground fallback
+│   ├── terminal/                # Multi-session PTY switcher
 │   ├── git/                     # Branch status, build-script modification warning & unified diff viewer
 │   └── settings/                # Themes, editor/terminal tuning, 1 GiB/2 GiB budget & privacy controls
 ├── protocol/                    # OpenAPI 3.1 REST schema + binary/JSON WebSocket PTY protocol spec
-├── runtime/                     # Go devkitd loopback TLS bridge + audited Termux bootstrap scripts
+├── runtime/                     # Embedded Python bridge and Standalone packager
 ├── registry/                    # Version-pinned compatibility & adapter manifests (registry-v1.json)
 ├── templates/                   # Certified Kotlin/Compose & Java/XML fixture manifest
 └── docs/                        # Threat model, compatibility matrix, V1.0 R&D gate & license notices
@@ -70,22 +65,21 @@ Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that 
 
 ## Building & Running Tests
 
-```powershell
-# Run all JVM & adversarial security unit tests across modules
-.\gradlew.bat test
+With JDK 17 and Android SDK 36 installed, run the Android checks and bridge regression tests:
 
-# Assemble the Narutama Android DevKit v1.0 Debug APK
-.\gradlew.bat :app:assembleDebug
+```sh
+./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug
+python3 -B -m unittest discover -s runtime/bridge -v
 ```
 
 ### Standalone APK for ARM64
 
-The standalone build packages the executable runtime and Android build tools in one APK. It builds Android projects on the device. Gradle can download project dependencies as needed.
+The Standalone build packages the executable runtime and Android build tools in one APK. It starts the runtime automatically when opened. It builds Android projects on the device. Gradle can download project dependencies as needed.
 
-Prepare an input directory with the verified ARM64 `jniLibs/arm64-v8a` tools and the JDK, Gradle, SDK, and optional Maven archives accepted by `runtime/standalone/package_dev_payload.py`. Run the packager with `--help` for input paths and then pass its output directory to Gradle.
+Prepare the verified ARM64 JDK, Gradle, SDK and native tools using `runtime/standalone/package_dev_payload.py`. Run the packager with `--help` for input paths. APK packaging requires the resulting directory and validates that it contains the current bridge source.
 
-```powershell
-.\gradlew.bat "-PnarutamaEmbeddedPayload=$payloadDirectory" :app:assembleDebug
+```sh
+./gradlew :app:assembleDebug -PnarutamaEmbeddedPayload=/path/to/arm64-payload
 ```
 
 The local development build installs as `id.narutama.devkit.standalone`. Its bundled profile uses OpenJDK 17, Gradle 9.1.0, Android Gradle Plugin 9.0.1, and Android SDK 36.

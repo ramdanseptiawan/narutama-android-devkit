@@ -83,7 +83,10 @@ GRADLE_TASKS = {
     "GENERATE_UNSIGNED_AAB": "bundleRelease",
     "GENERATE_SIGNED_APK": "assembleRelease",
     "GENERATE_SIGNED_AAB": "bundleRelease",
+    "CUSTOM": "custom",
 }
+CUSTOM_TASK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9:_-]{0,127}$")
+BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
 
 
 @dataclass(frozen=True, repr=False)
@@ -430,10 +433,10 @@ class DevKitDaemon:
         self.pty_sessions: dict[str, PtySession] = {}
         self._reconcile_build_jobs()
 
-        if not self.projects:
-            self._seed_initial_project()
-        else:
+        if self.projects:
             self._refresh_cloned_workspace_identity()
+        elif not self.embedded:
+            self._seed_initial_project()
 
     def _load_tokens(self) -> dict[str, str]:
         if self.tokens_file.exists():
@@ -480,10 +483,10 @@ class DevKitDaemon:
 
     def _seed_initial_project(self):
         proj = self._create_template_project(
-            display_name="Narutama Standalone Sample" if self.embedded else "S23 Ultra Native App",
-            package_name="id.narutama.standalonesample" if self.embedded else "id.narutama.s23native",
-            template_id="java-xml-agp87" if self.embedded else "kotlin-compose-agp87",
-            profile_id=self.embedded_profile if self.embedded else "agp87-api35-arm64",
+            display_name="S23 Ultra Native App",
+            package_name="id.narutama.s23native",
+            template_id="kotlin-compose-agp87",
+            profile_id="agp87-api35-arm64",
         )
         proj["trustState"] = "TRUSTED_EXECUTION"
         self.projects[proj["id"]] = proj
@@ -981,14 +984,18 @@ class DevKitDaemon:
             b_res = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, capture_output=True, text=True)
             if b_res.returncode == 0 and b_res.stdout.strip():
                 branch = b_res.stdout.strip()
-            s_res = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True)
-            for line in s_res.stdout.splitlines():
+            s_res = subprocess.run(
+                ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                cwd=root, capture_output=True, text=True, errors="replace", check=True,
+            )
+            entries = iter(s_res.stdout.split("\0"))
+            for line in entries:
                 if len(line) < 4:
                     continue
                 xy = line[:2]
-                rel = line[3:].strip()
-                if "->" in rel:
-                    rel = rel.split("->")[-1].strip()
+                rel = line[3:]
+                if any(code in xy for code in "RC"):
+                    next(entries, None)
                 staged = xy[0] not in (" ", "?")
                 code = xy.strip()[:1] or "M"
                 ctype = {"M": "MODIFIED", "A": "ADDED", "D": "DELETED", "?": "UNTRACKED"}.get(code, "MODIFIED")
@@ -1062,8 +1069,8 @@ class DevKitDaemon:
             from openai_agent import validate_config
             validate_config(openai_config)
             openai_config = {field: openai_config[field] for field in ("baseUrl", "model", "apiKey")}
-        elif self.embedded and wanted_bin != "bash" and not resolved_bin:
-            raise FileNotFoundError(f"{wanted_bin} is unavailable in this APK")
+        elif wanted_bin != "bash" and not resolved_bin:
+            raise FileNotFoundError(f"{wanted_bin} is unavailable. Install the CLI or open Shell separately.")
 
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
@@ -1072,14 +1079,6 @@ class DevKitDaemon:
 
         if resolved_bin and wanted_bin != "bash":
             argv = [resolved_bin]
-        elif wanted_bin != "bash":
-            # Launch real interactive Termux bash in project cwd with helpful install notice
-            init_msg = (
-                f'printf "\\033[1;36m[Narutama Live Termux PTY • Galaxy S23 Ultra]\\033[0m\\n'
-                f'\\033[33mCLI \'{wanted_bin}\' belum terinstal di PATH Termux. Membuka live bash shell di workspace proyek.\\033[0m\\n'
-                f'\\033[90mcwd: $(pwd) | arch: $(uname -m)\\033[0m\\n"; exec {shell_bin} -i'
-            )
-            argv = [shell_bin, "-c", init_msg]
         else:
             argv = [shell_bin, "-i"]
 
@@ -1261,6 +1260,11 @@ class DevKitDaemon:
         gradle_task = GRADLE_TASKS.get(task_enum)
         if gradle_task is None:
             raise ValueError("Unsupported Gradle task")
+        if task_enum == "CUSTOM":
+            custom = (req.get("customTask") or "").strip()
+            if not CUSTOM_TASK_RE.fullmatch(custom) or ".." in custom:
+                raise ValueError("Enter a valid Gradle task name (e.g. lintDebug or :app:dependencies).")
+            gradle_task = custom
         signing = None
         if req.get("signing") is not None:
             if not self.embedded or not task_enum.startswith("GENERATE_SIGNED_"):
@@ -1316,9 +1320,15 @@ class DevKitDaemon:
                                                                build_env.get("LD_LIBRARY_PATH", "")))
         gradle_bin = shutil.which(gradle_prefix[0]) or ""
 
-        task_path = "help" if task_enum == "SYNC_PROJECT" else f"{module.rstrip(':')}:{gradle_task}"
+        if task_enum == "SYNC_PROJECT":
+            task_path = "help"
+        elif task_enum == "CUSTOM" and ":" in gradle_task:
+            task_path = gradle_task
+        else:
+            task_path = f"{module.rstrip(':')}:{gradle_task}"
+        daemon_flag = "--daemon" if opts.get("useGradleDaemon") is True and not opts.get("lowResourceProfile") else "--no-daemon"
         argv = [
-            *gradle_prefix, task_path, "--no-daemon", "--console=plain",
+            *gradle_prefix, task_path, daemon_flag, "--console=plain",
             f"--max-workers={workers}", f"-Dorg.gradle.jvmargs={gradle_jvm_args(root, gradle_home, max_heap)}",
         ]
         if offline:
@@ -2005,6 +2015,22 @@ async def handle_client(daemon: DevKitDaemon, reader: asyncio.StreamReader, writ
             return
 
         m_del = re.match(r"^/v1/projects/([^/]+)$", path)
+        if method == "PATCH" and m_del:
+            pid = m_del.group(1)
+            if pid not in daemon.projects:
+                await send_http_json(writer, 404, {"message": "Project not found"})
+                return
+            req = json.loads(body.decode("utf-8"))
+            new_name = (req.get("displayName") or "").strip()
+            if not new_name or len(new_name) > 80:
+                await send_http_json(writer, 400, {"message": "Enter a valid project name (1-80 characters)."})
+                return
+            proj = daemon.projects[pid]
+            proj["displayName"] = new_name
+            daemon._save_projects()
+            await send_http_json(writer, 200, proj)
+            return
+
         if method == "DELETE" and m_del:
             pid = m_del.group(1)
             daemon.projects.pop(pid, None)
@@ -2124,22 +2150,170 @@ async def handle_client(daemon: DevKitDaemon, reader: asyncio.StreamReader, writ
             await send_http_json(writer, 200, {"ok": True})
             return
 
-        m_git = re.match(r"^/v1/projects/([^/]+)/git/(status|diff|stage|commit)$", path)
+        m_search = re.match(r"^/v1/projects/([^/]+)/search$", path)
+        if method == "GET" and m_search:
+            pid = m_search.group(1)
+            term = query.get("q", "")
+            case_sensitive = query.get("caseSensitive", "false").lower() == "true"
+            if not term:
+                await send_http_json(writer, 200, [])
+                return
+            root = daemon._resolve_safe_path(pid, "")
+            needle = term if case_sensitive else term.lower()
+
+            def _run_search():
+                matches = []
+                for dirpath, dirnames, filenames in os.walk(root):
+                    dirnames[:] = [d for d in sorted(dirnames) if d not in (".git", ".gradle", "build", ".idea")]
+                    dp = Path(dirpath)
+                    for fn in sorted(filenames):
+                        if len(matches) >= 200:
+                            return matches
+                        fp = dp / fn
+                        if fp.is_symlink():
+                            continue
+                        try:
+                            if fp.stat().st_size > 1024 * 1024:
+                                continue
+                            raw = fp.read_bytes()
+                            if b"\x00" in raw[:4096]:
+                                continue
+                            text = raw.decode("utf-8", errors="ignore")
+                        except OSError:
+                            continue
+                        rel_p = fp.relative_to(root).as_posix()
+                        for lineno, line in enumerate(text.splitlines(), start=1):
+                            hay = line if case_sensitive else line.lower()
+                            idx = hay.find(needle)
+                            if idx >= 0:
+                                matches.append({
+                                    "relativePath": rel_p,
+                                    "line": lineno,
+                                    "column": idx + 1,
+                                    "preview": line.strip()[:180],
+                                })
+                                if len(matches) >= 200:
+                                    return matches
+                return matches
+
+            await send_http_json(writer, 200, await asyncio.to_thread(_run_search))
+            return
+
+        m_git = re.match(r"^/v1/projects/([^/]+)/git/(status|diff|stage|unstage|discard|commit|branches|checkout|log|pull|push)$", path)
         if m_git:
             pid, sub = m_git.group(1), m_git.group(2)
             root = daemon._resolve_safe_path(pid, "")
-            if sub == "status":
-                await send_http_json(writer, 200, daemon.git_status(pid))
-            elif sub == "diff":
-                await send_http_json(writer, 200, daemon.git_diff(pid))
+            if sub in {"status", "diff"} and method == "GET":
+                result = daemon.git_status if sub == "status" else daemon.git_diff
+                await send_http_json(writer, 200, await asyncio.to_thread(result, pid))
+                return
+            if sub == "branches" and method == "GET":
+                def _list_branches():
+                    cur = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, capture_output=True, text=True)
+                    current = cur.stdout.strip() if cur.returncode == 0 else "main"
+                    br = subprocess.run(["git", "branch", "--format=%(refname:short)"], cwd=root, capture_output=True, text=True)
+                    items = [line.strip() for line in br.stdout.splitlines() if line.strip()] if br.returncode == 0 else [current]
+                    return {"current": current, "branches": items or [current]}
+                await send_http_json(writer, 200, await asyncio.to_thread(_list_branches))
+                return
+            if sub == "log" and method == "GET":
+                limit = max(1, min(100, int(query.get("limit", "25"))))
+                def _git_log():
+                    res = subprocess.run(
+                        ["git", "log", f"-n{limit}", "--format=%H\x1f%h\x1f%an\x1f%aI\x1f%s"],
+                        cwd=root, capture_output=True, text=True
+                    )
+                    if res.returncode != 0:
+                        return []
+                    commits = []
+                    for line in res.stdout.splitlines():
+                        parts = line.split("\x1f", 4)
+                        if len(parts) == 5:
+                            commits.append({
+                                "hash": parts[0],
+                                "shortHash": parts[1],
+                                "author": parts[2],
+                                "dateIso": parts[3],
+                                "subject": parts[4],
+                            })
+                    return commits
+                await send_http_json(writer, 200, await asyncio.to_thread(_git_log))
+                return
+            if method != "POST":
+                await send_http_json(writer, 405, {"message": "Unsupported method for this Git operation"})
+                return
+            if daemon.projects[pid].get("trustState") != "TRUSTED_EXECUTION":
+                await send_http_json(writer, 403, {"message": "Trust the project before changing the Git index"})
+                return
+            payload = json.loads(body.decode("utf-8")) if body else {}
+            if sub == "commit":
+                msg = (payload.get("message") or "").strip()
+                if not msg:
+                    await send_http_json(writer, 400, {"message": "Enter a commit message"})
+                    return
+                args = ["commit", "-m", msg]
             elif sub == "stage":
-                subprocess.run(["git", "add", "-A"], cwd=root, check=False)
-                await send_http_json(writer, 200, daemon.git_status(pid))
-            elif sub == "commit":
-                msg = json.loads(body.decode("utf-8")).get("message", "Update from Narutama IDE")
-                subprocess.run(["git", "add", "-A"], cwd=root, check=False)
-                subprocess.run(["git", "commit", "-m", msg], cwd=root, check=False)
-                await send_http_json(writer, 200, daemon.git_status(pid))
+                rel_path = (payload.get("path") or "").strip()
+                if rel_path:
+                    daemon._resolve_safe_path(pid, rel_path)
+                    args = ["add", "--", rel_path]
+                else:
+                    args = ["add", "-A"]
+            elif sub == "unstage":
+                rel_path = (payload.get("path") or "").strip()
+                if not rel_path:
+                    args = ["reset", "HEAD"]
+                else:
+                    daemon._resolve_safe_path(pid, rel_path)
+                    args = ["reset", "HEAD", "--", rel_path]
+            elif sub == "discard":
+                rel_path = (payload.get("path") or "").strip()
+                if not rel_path:
+                    await send_http_json(writer, 400, {"message": "Specify a file path to discard."})
+                    return
+                target_file = daemon._resolve_safe_path(pid, rel_path)
+                tracked = await asyncio.to_thread(
+                    subprocess.run, ["git", "ls-files", "--error-unmatch", "--", rel_path], cwd=root, capture_output=True, text=True
+                )
+                if tracked.returncode != 0:
+                    if target_file.is_file():
+                        target_file.unlink()
+                    elif target_file.is_dir() and target_file != root:
+                        shutil.rmtree(target_file, ignore_errors=True)
+                    await send_http_json(writer, 200, await asyncio.to_thread(daemon.git_status, pid))
+                    return
+                args = ["checkout", "HEAD", "--", rel_path]
+            elif sub == "checkout":
+                branch = (payload.get("branch") or "").strip()
+                create = bool(payload.get("create", False))
+                if not BRANCH_RE.fullmatch(branch) or ".." in branch or branch.startswith("-"):
+                    await send_http_json(writer, 400, {"message": "Enter a valid Git branch name."})
+                    return
+                args = ["checkout", "-b", branch] if create else ["checkout", branch]
+            elif sub == "pull":
+                args = ["pull", "--ff-only"]
+            elif sub == "push":
+                args = ["push"]
+            else:
+                await send_http_json(writer, 405, {"message": "Unsupported Git operation"})
+                return
+            result = await asyncio.to_thread(
+                subprocess.run, ["git", *args], cwd=root, capture_output=True, text=True
+            )
+            if result.returncode:
+                detail = result.stderr.strip()
+                if not detail and sub == "commit":
+                    detail = "No staged changes to commit. Stage files first."
+                elif not detail:
+                    detail = result.stdout.strip()
+                await send_http_json(writer, 409, {"message": detail[:500] or f"Git {sub} failed"})
+                return
+            status = await asyncio.to_thread(daemon.git_status, pid)
+            if sub == "commit":
+                status["commitHash"] = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=root, text=True
+                ).strip()
+            await send_http_json(writer, 200, status)
             return
 
         m_model = re.fullmatch(r"/v1/projects/([^/]+)/build-model", path)
@@ -2247,6 +2421,38 @@ async def handle_client(daemon: DevKitDaemon, reader: asyncio.StreamReader, writ
                 await send_http_json(writer, 404, {"code": "CLI_UNAVAILABLE", "message": str(exc), "recoverable": True})
             except ValueError as exc:
                 await send_http_json(writer, 400, {"code": "INVALID_TERMINAL_REQUEST", "message": str(exc), "recoverable": True})
+            return
+
+        m_diagnostic = re.fullmatch(r"/v1/terminals/([^/]+)/diagnostic", path)
+        if method == "POST" and m_diagnostic:
+            request = json.loads(body.decode("utf-8"))
+            job = daemon.jobs.get(request.get("jobId"))
+            sess = daemon.pty_sessions.get(m_diagnostic[1])
+            if (not job or not sess or job["projectId"] != sess.project_id or
+                    sess.agent_id not in {"ANTIGRAVITY", "CODEX", "CLAUDE_CODE", "OPENCODE", "OPENAI_COMPATIBLE"}):
+                await send_http_json(writer, 409, {"message": "Select an AI session in the project that produced this build."})
+                return
+            project = daemon.projects.get(sess.project_id)
+            if not project or project.get("trustState") != "TRUSTED_EXECUTION":
+                await send_http_json(writer, 403, {"message": "Trust the project before sending a diagnostic."})
+                return
+            if sess.proc.poll() is not None or sess.connection_state != "CONNECTED":
+                await send_http_json(writer, 409, {"message": "The AI session is not connected. Open it and retry."})
+                return
+            prompt = request.get("prompt", "")
+            if not isinstance(prompt, str):
+                await send_http_json(writer, 400, {"message": "Invalid diagnostic text."})
+                return
+            # Insert printable text in the CLI. The developer submits it in the terminal.
+            prompt = "".join(char if char.isprintable() else " " for char in prompt).strip()
+            data = prompt.encode("utf-8")[:3000].decode("utf-8", errors="ignore").encode("utf-8")
+            try:
+                if not data or os.write(sess.master_fd, data) != len(data):
+                    raise OSError("Diagnostic not inserted completely")
+            except OSError:
+                await send_http_json(writer, 409, {"message": "Could not insert the diagnostic. Check the session before retrying."})
+                return
+            await send_http_json(writer, 200, {"inserted": True})
             return
 
         m_tstop = re.match(r"^/v1/terminals/([^/]+)/stop$", path)

@@ -9,6 +9,8 @@ import id.narutama.devkit.core.model.FileAction
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.FileRevision
 import id.narutama.devkit.core.model.FileSnapshot
+import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.InstalledComponent
@@ -17,6 +19,7 @@ import id.narutama.devkit.core.model.JobId
 import id.narutama.devkit.core.model.JobSnapshot
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectBuildModel
+import id.narutama.devkit.core.model.ProjectSearchMatch
 import id.narutama.devkit.core.model.ProjectTemplate
 import id.narutama.devkit.core.model.RuntimeCapabilities
 import id.narutama.devkit.core.model.TerminalId
@@ -27,7 +30,6 @@ import id.narutama.devkit.core.model.TrustState
 import kotlinx.coroutines.flow.Flow
 import java.io.Closeable
 import java.io.File
-import java.io.InputStream
 
 data class PairingEnrollment(
     val connectionId: String,
@@ -82,15 +84,18 @@ interface RuntimeBackend {
         branch: String? = null,
         accessToken: String? = null
     ): Project
-    suspend fun importZipProject(
-        displayName: String,
-        zipInputStream: InputStream,
-        profileId: String
-    ): Project
     suspend fun registerImportedFolder(projectId: String, folderName: String): Project =
         error("Folder import requires the built-in runtime.")
     suspend fun setProjectTrust(projectId: String, trustState: TrustState): Project
+    suspend fun renameProject(projectId: String, displayName: String): Project =
+        error("Renaming projects requires the built-in runtime.")
     suspend fun deleteProject(projectId: String, deleteCanonicalFiles: Boolean)
+
+    suspend fun searchInFiles(
+        projectId: String,
+        query: String,
+        caseSensitive: Boolean = false
+    ): List<ProjectSearchMatch> = emptyList()
 
     suspend fun listFiles(
         projectId: String,
@@ -111,7 +116,15 @@ interface RuntimeBackend {
     suspend fun gitStatus(projectId: String): GitStatus
     suspend fun gitDiff(projectId: String): GitDiff
     suspend fun gitStageAll(projectId: String): GitStatus
+    suspend fun gitStageFile(projectId: String, relativePath: String): GitStatus = gitStageAll(projectId)
+    suspend fun gitUnstageFile(projectId: String, relativePath: String): GitStatus = gitStatus(projectId)
+    suspend fun gitDiscardFile(projectId: String, relativePath: String): GitStatus = gitStatus(projectId)
     suspend fun gitCommit(projectId: String, message: String): GitStatus
+    suspend fun gitBranches(projectId: String): GitBranchesInfo = GitBranchesInfo("main", listOf("main"))
+    suspend fun gitCheckoutBranch(projectId: String, branch: String, create: Boolean = false): GitStatus = gitStatus(projectId)
+    suspend fun gitLog(projectId: String, limit: Int = 25): List<GitCommitSummary> = emptyList()
+    suspend fun gitPull(projectId: String): GitStatus = gitStatus(projectId)
+    suspend fun gitPush(projectId: String): GitStatus = gitStatus(projectId)
 
     // Managed Gradle Build & Artifacts
     suspend fun projectBuildModel(projectId: String): ProjectBuildModel? = null
@@ -128,6 +141,9 @@ interface RuntimeBackend {
     suspend fun markAgentAuthenticated(agentId: AgentId, authenticated: Boolean): AgentAdapterInfo
     suspend fun listTerminalSessions(projectId: String? = null): List<TerminalSession>
     suspend fun startTerminal(request: TerminalRequest): TerminalId
+    suspend fun stageBuildDiagnostic(session: TerminalId, job: JobId, prompt: String) {
+        error("Build diagnostics require a connected AI session in a live runtime.")
+    }
     suspend fun attachTerminal(id: TerminalId): TerminalConnection
     suspend fun stopTerminal(id: TerminalId)
 }

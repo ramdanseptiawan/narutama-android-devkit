@@ -15,7 +15,6 @@ import id.narutama.devkit.core.model.JobStatus
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.RunTarget
 import id.narutama.devkit.core.model.QueuedBuild
-import id.narutama.devkit.core.model.RuntimeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -45,7 +44,8 @@ internal data class BuildState(
 internal class BuildCoordinator(private val context: Context, private val container: DevKitAppContainer) {
     private data class Pending(
         val label: QueuedBuild, val project: Project, val task: BuildTask,
-        val offline: Boolean, val install: Boolean, val signing: BuildSigning?, val target: RunTarget?
+        val offline: Boolean, val install: Boolean, val signing: BuildSigning?, val target: RunTarget?,
+        val customTask: String? = null
     )
 
     private val backend get() = container.runtimeBackend
@@ -55,10 +55,22 @@ internal class BuildCoordinator(private val context: Context, private val contai
     val state = mutableState.asStateFlow()
     private var serviceRequested = false
 
-    fun enqueue(project: Project, task: BuildTask, offline: Boolean, install: Boolean, signing: BuildSigning?, target: RunTarget?) {
-        val title = if (install) target?.let { "Run ${it.module} · ${it.variant}" } ?: "Run Debug" else task.displayTitle
+    fun enqueue(
+        project: Project,
+        task: BuildTask,
+        offline: Boolean,
+        install: Boolean,
+        signing: BuildSigning?,
+        target: RunTarget?,
+        customTask: String? = null
+    ) {
+        val title = when {
+            task == BuildTask.CUSTOM && !customTask.isNullOrBlank() -> customTask
+            install -> target?.let { "Run ${it.module} · ${it.variant}" } ?: "Run Debug"
+            else -> task.displayTitle
+        }
         val label = QueuedBuild(UUID.randomUUID().toString(), title, project.displayName)
-        queue.addLast(Pending(label, project, task, offline, install, signing, target))
+        queue.addLast(Pending(label, project, task, offline, install, signing, target, customTask))
         publishQueue()
         startServiceIfNeeded()
     }
@@ -127,7 +139,7 @@ internal class BuildCoordinator(private val context: Context, private val contai
             onStarted(next.project.displayName)
             try {
                 val settings = container.preferencesRepository.preferencesFlow.first()
-                val ram = container.companionLauncher.readDeviceTelemetry().availableRamMiB
+                val ram = container.telemetryReader.readDeviceTelemetry().availableRamMiB
                 val target = next.target
                 val debugTask = next.task == BuildTask.ASSEMBLE_DEBUG || next.task == BuildTask.TEST_DEBUG_UNIT_TEST
                 val request = BuildRequest(
@@ -135,7 +147,8 @@ internal class BuildCoordinator(private val context: Context, private val contai
                     module = target?.module ?: ":app",
                     options = settings.buildOptions(ram, next.offline),
                     idempotencyKey = next.label.id, signing = next.signing,
-                    variant = target?.variant?.takeIf { debugTask }
+                    variant = target?.variant?.takeIf { debugTask },
+                    customTask = next.customTask
                 )
                 container.prepareRuntime()
                 val id = start(request)
@@ -215,8 +228,7 @@ internal class BuildCoordinator(private val context: Context, private val contai
     }
 
     private suspend fun finish(result: FinishedBuild, install: Boolean) {
-        val ready = install && result.snapshot.status == JobStatus.SUCCEEDED &&
-            backend.capabilities().runtimeMode != RuntimeMode.SANDBOX_SIMULATION
+        val ready = install && result.snapshot.status == JobStatus.SUCCEEDED
         mutableState.update {
             it.copy(artifacts = result.artifacts, readyToInstall = if (ready) it.readyToInstall + result else it.readyToInstall)
         }

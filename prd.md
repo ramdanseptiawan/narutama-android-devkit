@@ -2,6 +2,8 @@
 
 > **AI-Powered Android Development, on Android.**
 
+> Implementation update. The app opens Projects and uses the bundled Standalone runtime for builds. The Termux Companion and Sandbox requirements below describe the original proposal.
+
 | Metadata | Value |
 |---|---|
 | Version | 1.0 draft |

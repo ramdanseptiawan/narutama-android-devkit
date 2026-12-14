@@ -3,22 +3,18 @@
 
     <!-- Local loopback TLS bridge + Maven/Git/AI provider outbound connectivity -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <!-- Android 16/17+ local network permission for companion loopback IPC where enforced -->
+    <!-- Android 16/17+ local network permission for loopback IPC where enforced -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
-
-    <!-- Explicit Termux companion integration (architecture.md §6.1) -->
-    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
 
     <!-- Explicit user-confirmed APK installer handoff via FileProvider (prd.md BLD-07) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Companion visibility and launcher resolution on Android 12/12L. -->
     <queries>
-        <package android:name="com.termux" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -31,7 +27,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@drawable/ic_narutama_logo"
-        android:label="@string/app_name"
+        android:label="@string/standalone_app_name"
         android:roundIcon="@drawable/ic_narutama_logo"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"

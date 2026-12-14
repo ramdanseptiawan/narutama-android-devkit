@@ -3,31 +3,48 @@ package id.narutama.devkit.feature.git
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,12 +53,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
+import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
 import id.narutama.devkit.core.model.GitStatus
 
@@ -49,14 +69,102 @@ import id.narutama.devkit.core.model.GitStatus
 fun GitChangesPanel(
     gitStatus: GitStatus?,
     gitDiff: GitDiff?,
+    gitBranches: GitBranchesInfo? = null,
+    gitCommits: List<GitCommitSummary> = emptyList(),
     onRefreshGit: () -> Unit,
     onStageAll: () -> Unit,
+    onStageFile: (String) -> Unit = {},
+    onUnstageFile: (String) -> Unit = {},
+    onDiscardFile: (String) -> Unit = {},
     onCommitChanges: (String) -> Unit,
+    onCheckoutBranch: (branch: String, create: Boolean) -> Unit = { _, _ -> },
+    onPullGit: () -> Unit = {},
+    onPushGit: () -> Unit = {},
     onOpenFileInEditor: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
-    var commitMessage by remember { mutableStateOf("") }
+    var commitMessage by remember(gitStatus?.projectId) { mutableStateOf("") }
+    var reviewCommit by remember(gitStatus?.projectId) { mutableStateOf(false) }
+    var showHistory by remember(gitStatus?.projectId) { mutableStateOf(false) }
+    var branchMenuOpen by remember { mutableStateOf(false) }
+    var showCreateBranchDialog by remember { mutableStateOf(false) }
+    var newBranchName by remember { mutableStateOf("") }
+    var discardTarget by remember { mutableStateOf<String?>(null) }
+    var expandedHunks by remember(gitStatus?.projectId) { mutableStateOf(setOf<String>()) }
+    val changes = gitStatus?.changes.orEmpty()
+    val staged = changes.filter { it.staged }
+
+    if (reviewCommit) {
+        AlertDialog(
+            onDismissRequest = { reviewCommit = false },
+            title = { Text("Commit ${staged.size} staged files?") },
+            text = {
+                LazyColumn(modifier = Modifier.heightIn(max = 240.dp)) {
+                    items(staged) { change -> Text(change.relativePath, modifier = Modifier.padding(vertical = 4.dp)) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = staged.isNotEmpty(), onClick = {
+                    val msg = commitMessage.trim()
+                    reviewCommit = false
+                    commitMessage = ""
+                    onCommitChanges(msg)
+                }) { Text("Commit staged files") }
+            },
+            dismissButton = { TextButton(onClick = { reviewCommit = false }) { Text("Cancel") } }
+        )
+    }
+
+    discardTarget?.let { path ->
+        AlertDialog(
+            onDismissRequest = { discardTarget = null },
+            title = { Text("Discard changes in ${path.substringAfterLast('/')}?") },
+            text = { Text("Uncommitted edits in '$path' will be permanently reverted.") },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = forge.coralError),
+                    onClick = {
+                        discardTarget = null
+                        onDiscardFile(path)
+                    }
+                ) { Text("Discard") }
+            },
+            dismissButton = {
+                TextButton(onClick = { discardTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showCreateBranchDialog) {
+        AlertDialog(
+            onDismissRequest = { showCreateBranchDialog = false },
+            title = { Text("Create and switch branch") },
+            text = {
+                OutlinedTextField(
+                    value = newBranchName,
+                    onValueChange = { newBranchName = it },
+                    label = { Text("Branch name (e.g. feat/login)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = newBranchName.isNotBlank(),
+                    onClick = {
+                        val target = newBranchName.trim()
+                        showCreateBranchDialog = false
+                        newBranchName = ""
+                        onCheckoutBranch(target, true)
+                    }
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCreateBranchDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 
     Column(
         modifier = modifier
@@ -70,34 +178,106 @@ fun GitChangesPanel(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusPill(
-                        label = "branch: ${gitStatus?.branch ?: "main"}",
-                        fgColor = forge.violetGit,
-                        bgColor = forge.violetBg
-                    )
-                    Spacer(Modifier.width(8.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box {
+                        Surface(
+                            onClick = { branchMenuOpen = true },
+                            shape = RoundedCornerShape(999.dp),
+                            color = forge.violetBg
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Default.AccountTree, contentDescription = null, tint = forge.violetGit, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = gitBranches?.current ?: gitStatus?.branch ?: "main",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = forge.violetGit,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        DropdownMenu(expanded = branchMenuOpen, onDismissRequest = { branchMenuOpen = false }) {
+                            gitBranches?.branches.orEmpty().forEach { br ->
+                                DropdownMenuItem(
+                                    text = { Text(if (br == gitBranches?.current) "● $br" else br) },
+                                    onClick = {
+                                        branchMenuOpen = false
+                                        if (br != gitBranches?.current) onCheckoutBranch(br, false)
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("+ New branch…") },
+                                leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                                onClick = {
+                                    branchMenuOpen = false
+                                    showCreateBranchDialog = true
+                                }
+                            )
+                        }
+                    }
+
                     Text(
-                        text = "${gitStatus?.changes?.size ?: 0} changed files",
-                        style = MaterialTheme.typography.titleSmall
+                        text = "${staged.size} staged · ${changes.size} changed",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                Row {
-                    FilledTonalButton(
-                        enabled = !gitStatus?.changes.isNullOrEmpty(),
-                        onClick = onStageAll
-                    ) {
-                        Icon(Icons.Default.DoneAll, contentDescription = null)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Stage All")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = { showHistory = !showHistory }) {
+                        Icon(
+                            Icons.Default.History,
+                            contentDescription = "Toggle commit history",
+                            tint = if (showHistory) forge.cyanFocus else MaterialTheme.colorScheme.onSurface
+                        )
                     }
                     IconButton(onClick = onRefreshGit) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Git diff")
+                        Icon(Icons.Default.Refresh, contentDescription = "Refresh Git status")
                     }
                 }
             }
 
-            // Build script modification trust reminder (architecture.md §12)
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilledTonalButton(
+                    enabled = changes.isNotEmpty(),
+                    onClick = onStageAll,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Stage All")
+                }
+                OutlinedButton(
+                    onClick = onPullGit,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Pull")
+                }
+                OutlinedButton(
+                    onClick = onPushGit,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Push")
+                }
+            }
+
             if (gitStatus?.requiresTrustRevalidation == true) {
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -110,108 +290,208 @@ fun GitChangesPanel(
                     Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "Gradle build scripts or wrapper files were modified! Review diff carefully before running a managed build.",
+                        "Gradle build scripts or wrapper files were modified. Review the diff before running a build.",
                         style = MaterialTheme.typography.bodySmall,
                         color = forge.amberWarning
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = commitMessage,
-                    onValueChange = { commitMessage = it },
-                    placeholder = { Text("Explicit commit message (no auto-push)...") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                Button(
-                    enabled = commitMessage.isNotBlank() && !gitStatus?.changes.isNullOrEmpty(),
-                    onClick = {
-                        onCommitChanges(commitMessage.trim())
-                        commitMessage = ""
-                    }
+            if (!showHistory) {
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.Check, contentDescription = null)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Commit")
+                    OutlinedTextField(
+                        value = commitMessage,
+                        onValueChange = { commitMessage = it },
+                        placeholder = { Text("Commit message (never auto-pushed)...") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(
+                        enabled = commitMessage.isNotBlank() && staged.isNotEmpty(),
+                        onClick = { reviewCommit = true }
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Commit")
+                    }
                 }
             }
         }
 
-        // Unified Diff Viewer
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            val hunks = gitDiff?.hunks.orEmpty()
-            if (hunks.isEmpty()) {
-                item {
-                    ForgeCard {
-                        Text("Working Tree Clean", style = MaterialTheme.typography.titleMedium)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Edits made in the Code Editor or by AI CLI agents (agy, codex, claude) appear here immediately for review.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = forge.mutedText
-                        )
+        if (showHistory) {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (gitCommits.isEmpty()) {
+                    item {
+                        ForgeCard {
+                            Text("No commit history yet", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text("Make your first commit to see history here.", style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
+                        }
                     }
-                }
-            } else {
-                items(hunks, key = { it.relativePath }) { hunk ->
-                    ForgeCard(
-                        contentPadding = PaddingValues(12.dp),
-                        onClick = { onOpenFileInEditor(hunk.relativePath) }
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                } else {
+                    items(gitCommits, key = { it.hash }) { commit ->
+                        ForgeCard(contentPadding = PaddingValues(12.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(commit.subject, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                Spacer(Modifier.width(8.dp))
+                                StatusPill(label = commit.shortHash, fgColor = forge.cyanFocus, bgColor = forge.cyanBg, showDot = false)
+                            }
+                            Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "[${hunk.changeType.code}] ${hunk.relativePath}",
-                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = NarutamaMonoFont)
-                            )
-                            Text(
-                                text = "+${hunk.additions} / -${hunk.deletions}",
-                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
-                                color = forge.emeraldVerified
+                                "${commit.author} · ${commit.dateIso.take(10)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.mutedText
                             )
                         }
-                        Spacer(Modifier.height(8.dp))
-                        Surface(
-                            color = Color(0xFF080B11),
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, forge.hairlineBorder),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                hunk.unifiedPatch.lines().take(80).forEach { line ->
-                                    val (lineColor, lineBg) = when {
-                                        line.startsWith("+++") || line.startsWith("---") -> forge.mutedText to Color.Transparent
-                                        line.startsWith("@@") -> forge.violetGit to forge.violetBg.copy(alpha = 0.35f)
-                                        line.startsWith("+") -> forge.emeraldVerified to forge.emeraldBg.copy(alpha = 0.35f)
-                                        line.startsWith("-") -> forge.coralError to forge.coralBg.copy(alpha = 0.35f)
-                                        else -> Color(0xFFCBD5E1) to Color.Transparent
-                                    }
-                                    Text(
-                                        text = line,
-                                        color = lineColor,
-                                        fontFamily = NarutamaMonoFont,
-                                        fontSize = 11.sp,
-                                        lineHeight = 15.sp,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .background(lineBg)
-                                            .padding(horizontal = 4.dp)
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Per-file Staging & Discard Controls
+                if (changes.isNotEmpty()) {
+                    item {
+                        ForgeCard(contentPadding = PaddingValues(12.dp)) {
+                            Text("Changed Files", style = MaterialTheme.typography.titleSmall)
+                            Spacer(Modifier.height(6.dp))
+                            changes.forEach { change ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    StatusPill(
+                                        label = change.changeType.code,
+                                        fgColor = if (change.staged) forge.emeraldVerified else forge.amberWarning,
+                                        bgColor = if (change.staged) forge.emeraldBg else forge.amberBg,
+                                        showDot = false
                                     )
+                                    Text(
+                                        text = change.relativePath,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    FilterChip(
+                                        selected = change.staged,
+                                        onClick = {
+                                            if (change.staged) onUnstageFile(change.relativePath)
+                                            else onStageFile(change.relativePath)
+                                        },
+                                        label = { Text(if (change.staged) "Staged" else "Stage", style = MaterialTheme.typography.labelSmall) }
+                                    )
+                                    IconButton(
+                                        onClick = { discardTarget = change.relativePath },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Restore,
+                                            contentDescription = "Discard ${change.relativePath}",
+                                            tint = forge.coralError,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Unified Diff Viewer
+                val hunks = gitDiff?.hunks.orEmpty()
+                if (hunks.isEmpty() && changes.isEmpty()) {
+                    item {
+                        ForgeCard {
+                            Text("Working Tree Clean", style = MaterialTheme.typography.titleMedium)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Edits made in the Code Editor or by AI CLI agents appear here for review.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = forge.mutedText
+                            )
+                        }
+                    }
+                } else {
+                    items(hunks, key = { it.relativePath }) { hunk ->
+                        val allLines = remember(hunk.unifiedPatch) { hunk.unifiedPatch.lines() }
+                        val isExpanded = hunk.relativePath in expandedHunks
+                        val visibleLines = if (isExpanded) allLines else allLines.take(80)
+                        ForgeCard(
+                            contentPadding = PaddingValues(12.dp),
+                            onClick = { onOpenFileInEditor(hunk.relativePath) }
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "[${hunk.changeType.code}] ${hunk.relativePath}",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = NarutamaMonoFont),
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "+${hunk.additions} / -${hunk.deletions}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = forge.emeraldVerified
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                color = forge.diffBg,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, forge.hairlineBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    visibleLines.forEach { line ->
+                                        val (lineColor, lineBg) = when {
+                                            line.startsWith("+++") || line.startsWith("---") -> forge.mutedText to Color.Transparent
+                                            line.startsWith("@@") -> forge.violetGit to forge.violetBg.copy(alpha = 0.35f)
+                                            line.startsWith("+") -> forge.emeraldVerified to forge.emeraldBg.copy(alpha = 0.35f)
+                                            line.startsWith("-") -> forge.coralError to forge.coralBg.copy(alpha = 0.35f)
+                                            else -> forge.diffContextText to Color.Transparent
+                                        }
+                                        Text(
+                                            text = line,
+                                            color = lineColor,
+                                            fontFamily = NarutamaMonoFont,
+                                            fontSize = 11.sp,
+                                            lineHeight = 15.sp,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(lineBg)
+                                                .padding(horizontal = 4.dp)
+                                        )
+                                    }
+                                    if (!isExpanded && allLines.size > 80) {
+                                        Spacer(Modifier.height(6.dp))
+                                        TextButton(
+                                            onClick = { expandedHunks = expandedHunks + hunk.relativePath }
+                                        ) {
+                                            Text("Show ${allLines.size - 80} more lines…")
+                                        }
+                                    }
                                 }
                             }
                         }

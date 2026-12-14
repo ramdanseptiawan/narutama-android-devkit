@@ -41,6 +41,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -77,7 +78,10 @@ data class ForgeSemanticColors(
     val coralBg: Color,
     val violetGit: Color,
     val violetBg: Color,
-    val mutedText: Color
+    val mutedText: Color,
+    val codeType: Color = Color(0xFF7DD3FC),
+    val diffBg: Color = Color(0xFF080B11),
+    val diffContextText: Color = Color(0xFFCBD5E1)
 )
 
 val LocalForgeColors = staticCompositionLocalOf {
@@ -243,7 +247,10 @@ fun NarutamaDevKitTheme(
             coralBg = Color(0xFFFFE4E6),
             violetGit = Color(0xFF7C3AED),
             violetBg = Color(0xFFEDE9FE),
-            mutedText = Color(0xFF52627A)
+            mutedText = Color(0xFF52627A),
+            codeType = Color(0xFF0369A1),
+            diffBg = Color(0xFFF8FAFC),
+            diffContextText = Color(0xFF334155)
         )
         DevKitThemeMode.AMOLED_BLACK -> LocalForgeColors.current.copy(
             canvasBg = Color(0xFF000000),
@@ -446,10 +453,16 @@ fun AdjustableHorizontalSplitPane(
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
-    val density = LocalDensity.current
     var leftFraction by remember { mutableFloatStateOf(initialLeftWeight) }
+    var containerWidthPx by remember { mutableFloatStateOf(1100f) }
 
-    Row(modifier = modifier.fillMaxSize()) {
+    Row(
+        modifier = modifier
+            .fillMaxSize()
+            .onSizeChanged { size ->
+                if (size.width > 0) containerWidthPx = size.width.toFloat()
+            }
+    ) {
         Box(
             modifier = Modifier
                 .weight(leftFraction)
@@ -460,13 +473,13 @@ fun AdjustableHorizontalSplitPane(
 
         Box(
             modifier = Modifier
-                .width(12.dp)
+                .width(24.dp)
                 .fillMaxHeight()
                 .semantics { contentDescription = "Resize workspace split pane" }
                 .pointerInput(Unit) {
                     detectHorizontalDragGestures { change, dragAmount ->
                         change.consume()
-                        val deltaFraction = with(density) { dragAmount / 1100.dp.toPx() }
+                        val deltaFraction = dragAmount / containerWidthPx.coerceAtLeast(320f)
                         leftFraction = (leftFraction + deltaFraction).coerceIn(minWeight, maxWeight)
                     }
                 },
@@ -481,9 +494,9 @@ fun AdjustableHorizontalSplitPane(
             Box(
                 modifier = Modifier
                     .width(4.dp)
-                    .height(36.dp)
+                    .height(40.dp)
                     .clip(RoundedCornerShape(2.dp))
-                    .background(forge.mutedText.copy(alpha = 0.55f))
+                    .background(forge.mutedText.copy(alpha = 0.6f))
             )
         }
 

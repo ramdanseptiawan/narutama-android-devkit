@@ -23,13 +23,22 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,6 +47,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -215,7 +227,7 @@ fun NarutamaCodeEditor(
     onContentChange: (String) -> Unit,
     onSaveClick: () -> Unit,
     onReloadFromDisk: () -> Unit,
-    onForceOverwrite: () -> Unit,
+    onReviewDisk: () -> Unit,
     modifier: Modifier = Modifier,
     jumpToLine: Int? = null,
     jumpToColumn: Int = 1,
@@ -238,6 +250,28 @@ fun NarutamaCodeEditor(
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var replaceQuery by remember { mutableStateOf("") }
+    var searchCaseSensitive by remember { mutableStateOf(false) }
+    var activeMatchIndex by remember(relativePath, searchQuery, searchCaseSensitive) { mutableStateOf(0) }
+    var showGoToLineDialog by remember { mutableStateOf(false) }
+    var goToLineInput by remember { mutableStateOf("") }
+    var outlineMenuOpen by remember { mutableStateOf(false) }
+
+    val searchMatches = remember(tfValue.text, searchQuery, searchCaseSensitive, showSearchBar) {
+        if (!showSearchBar || searchQuery.isEmpty()) emptyList()
+        else {
+            val results = mutableListOf<TextRange>()
+            var idx = tfValue.text.indexOf(searchQuery, startIndex = 0, ignoreCase = !searchCaseSensitive)
+            while (idx >= 0 && results.size < 500) {
+                results.add(TextRange(idx, idx + searchQuery.length))
+                idx = tfValue.text.indexOf(searchQuery, startIndex = idx + searchQuery.length.coerceAtLeast(1), ignoreCase = !searchCaseSensitive)
+            }
+            results
+        }
+    }
+
+    val outlineSymbols = remember(tfValue.text, language) {
+        extractOutlineSymbols(tfValue.text, language)
+    }
 
     val palette = SyntaxPalette(
         keyword = forge.cyanFocus,
@@ -245,18 +279,35 @@ fun NarutamaCodeEditor(
         stringLiteral = forge.emeraldVerified,
         comment = forge.mutedText,
         number = forge.violetGit,
-        typeName = Color(0xFF7DD3FC)
+        typeName = forge.codeType
     )
 
     val sourceHighlightColor = forge.coralError.copy(alpha = 0.25f)
-    val visualTransformation = remember(language, palette, sourceHighlight, sourceHighlightColor) {
+    val matchHighlightColor = forge.amberWarning.copy(alpha = 0.22f)
+    val activeMatchColor = forge.cyanFocus.copy(alpha = 0.42f)
+    val visualTransformation = remember(
+        language, palette, sourceHighlight, sourceHighlightColor, searchMatches, activeMatchIndex, matchHighlightColor, activeMatchColor
+    ) {
         VisualTransformation { annotated ->
             val syntax = CodeSyntaxHighlighter.highlight(annotated.text, language, palette)
             val range = sourceHighlight
-            val highlighted = if (range != null && range.end <= annotated.length) {
+            val needsOverlay = (range != null && range.end <= annotated.length) || searchMatches.isNotEmpty()
+            val highlighted = if (needsOverlay) {
                 buildAnnotatedString {
                     append(syntax)
-                    addStyle(SpanStyle(background = sourceHighlightColor), range.start, range.end)
+                    searchMatches.forEachIndexed { idx, match ->
+                        if (match.end <= annotated.length) {
+                            val bg = if (idx == activeMatchIndex.coerceIn(0, (searchMatches.size - 1).coerceAtLeast(0))) {
+                                activeMatchColor
+                            } else {
+                                matchHighlightColor
+                            }
+                            addStyle(SpanStyle(background = bg), match.start, match.end)
+                        }
+                    }
+                    if (range != null && range.end <= annotated.length) {
+                        addStyle(SpanStyle(background = sourceHighlightColor), range.start, range.end)
+                    }
                 }
             } else {
                 syntax
@@ -292,6 +343,54 @@ fun NarutamaCodeEditor(
             }
         }
         onJumpHandled()
+    }
+
+    var requestedLineJump by remember(relativePath) { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(relativePath, requestedLineJump) {
+        val targetLine = requestedLineJump ?: return@LaunchedEffect
+        val text = tfValue.text
+        val layout = textLayout
+        val line = targetLine.coerceIn(1, lineCount)
+        var lineStart = 0
+        repeat(line - 1) { lineStart = text.indexOf('\n', lineStart) + 1 }
+        val lineEnd = text.indexOf('\n', lineStart).let { if (it < 0) text.length else it }
+        sourceHighlight = TextRange(lineStart, lineEnd)
+        tfValue = tfValue.copy(selection = TextRange(lineStart), composition = null)
+        if (layout != null && lineStart <= layout.layoutInput.text.length) {
+            val cursor = layout.getCursorRect(lineStart)
+            verticalScroll.scrollTo(cursor.top.toInt().coerceIn(0, verticalScroll.maxValue))
+        }
+        requestedLineJump = null
+    }
+
+    if (showGoToLineDialog) {
+        AlertDialog(
+            onDismissRequest = { showGoToLineDialog = false },
+            title = { Text("Go to Line (1–$lineCount)") },
+            text = {
+                OutlinedTextField(
+                    value = goToLineInput,
+                    onValueChange = { goToLineInput = it.filter(Char::isDigit) },
+                    label = { Text("Line number") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = goToLineInput.toIntOrNull() != null,
+                    onClick = {
+                        goToLineInput.toIntOrNull()?.let { requestedLineJump = it }
+                        showGoToLineDialog = false
+                    }
+                ) { Text("Jump") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToLineDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 
     Column(
@@ -358,6 +457,35 @@ fun NarutamaCodeEditor(
                     ) {
                         Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo edit")
                     }
+                    if (outlineSymbols.isNotEmpty()) {
+                        Box {
+                            IconButton(onClick = { outlineMenuOpen = true }) {
+                                Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = "Code outline")
+                            }
+                            DropdownMenu(expanded = outlineMenuOpen, onDismissRequest = { outlineMenuOpen = false }) {
+                                outlineSymbols.take(40).forEach { sym ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "${sym.kind} ${sym.name} :${sym.line}",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont)
+                                            )
+                                        },
+                                        onClick = {
+                                            outlineMenuOpen = false
+                                            requestedLineJump = sym.line
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    IconButton(onClick = {
+                        goToLineInput = ""
+                        showGoToLineDialog = true
+                    }) {
+                        Icon(Icons.Default.Tag, contentDescription = "Go to line")
+                    }
                     IconButton(onClick = { showSearchBar = !showSearchBar }) {
                         Icon(Icons.Default.Search, contentDescription = "Find and replace in file")
                     }
@@ -389,71 +517,169 @@ fun NarutamaCodeEditor(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
-                    Column(modifier = Modifier.weight(1f)) {
+                    var requestedLineJump by remember(relativePath) { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(relativePath, requestedLineJump) {
+        val targetLine = requestedLineJump ?: return@LaunchedEffect
+        val text = tfValue.text
+        val layout = textLayout
+        val line = targetLine.coerceIn(1, lineCount)
+        var lineStart = 0
+        repeat(line - 1) { lineStart = text.indexOf('\n', lineStart) + 1 }
+        val lineEnd = text.indexOf('\n', lineStart).let { if (it < 0) text.length else it }
+        sourceHighlight = TextRange(lineStart, lineEnd)
+        tfValue = tfValue.copy(selection = TextRange(lineStart), composition = null)
+        if (layout != null && lineStart <= layout.layoutInput.text.length) {
+            val cursor = layout.getCursorRect(lineStart)
+            verticalScroll.scrollTo(cursor.top.toInt().coerceIn(0, verticalScroll.maxValue))
+        }
+        requestedLineJump = null
+    }
+
+    if (showGoToLineDialog) {
+        AlertDialog(
+            onDismissRequest = { showGoToLineDialog = false },
+            title = { Text("Go to Line (1–$lineCount)") },
+            text = {
+                OutlinedTextField(
+                    value = goToLineInput,
+                    onValueChange = { goToLineInput = it.filter(Char::isDigit) },
+                    label = { Text("Line number") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = goToLineInput.toIntOrNull() != null,
+                    onClick = {
+                        goToLineInput.toIntOrNull()?.let { requestedLineJump = it }
+                        showGoToLineDialog = false
+                    }
+                ) { Text("Jump") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToLineDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "External Edit Detected (HTTP 412 Revision $conflictExternalRevision)",
                             style = MaterialTheme.typography.labelLarge,
                             color = forge.amberWarning
                         )
                         Text(
-                            text = "An AI agent or shell modified this file on disk. Unsaved draft was preserved safely.",
+                            text = "The file on disk differs from the draft. Review it before saving over those changes.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                     OutlinedButton(onClick = onReloadFromDisk) {
-                        Text("Reload Disk")
+                        Text("Discard draft")
                     }
                     Button(
-                        onClick = onForceOverwrite,
+                        onClick = onReviewDisk,
                         colors = ButtonDefaults.buttonColors(containerColor = forge.amberWarning, contentColor = Color.Black)
                     ) {
-                        Text("Overwrite")
+                        Text("Review disk")
                     }
                 }
             }
         }
 
-        // Find & Replace Bar (PRJ-07)
+        // Find & Replace Bar (Next/Prev, Match Counter, Case Sensitive, Replace & Replace All)
         if (showSearchBar) {
+            val safeIndex = if (searchMatches.isEmpty()) 0 else activeMatchIndex.coerceIn(0, searchMatches.lastIndex)
+            val focusMatch: (Int) -> Unit = { idx ->
+                if (searchMatches.isNotEmpty()) {
+                    val wrapped = ((idx % searchMatches.size) + searchMatches.size) % searchMatches.size
+                    activeMatchIndex = wrapped
+                    val range = searchMatches[wrapped]
+                    tfValue = tfValue.copy(selection = range, composition = null)
+                }
+            }
             Surface(
                 color = forge.panelBg,
                 border = BorderStroke(1.dp, forge.hairlineBorder)
             ) {
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        label = { Text("Find") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = replaceQuery,
-                        onValueChange = { replaceQuery = it },
-                        label = { Text("Replace") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    FilledTonalButton(
-                        enabled = searchQuery.isNotEmpty() && !isReadOnly,
-                        onClick = {
-                            if (searchQuery.isNotEmpty() && tfValue.text.contains(searchQuery)) {
-                                val updated = tfValue.text.replace(searchQuery, replaceQuery)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            label = { Text("Find") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = if (searchQuery.isEmpty()) "" else if (searchMatches.isEmpty()) "0" else "${safeIndex + 1}/${searchMatches.size}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                            color = forge.mutedText
+                        )
+                        FilterChip(
+                            selected = searchCaseSensitive,
+                            onClick = { searchCaseSensitive = !searchCaseSensitive },
+                            label = { Text("Aa", style = MaterialTheme.typography.labelSmall) }
+                        )
+                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex - 1) }) {
+                            Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Previous match")
+                        }
+                        IconButton(enabled = searchMatches.isNotEmpty(), onClick = { focusMatch(safeIndex + 1) }) {
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Next match")
+                        }
+                        IconButton(onClick = { showSearchBar = false }) {
+                            Icon(Icons.Default.Close, contentDescription = "Close find bar")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = replaceQuery,
+                            onValueChange = { replaceQuery = it },
+                            label = { Text("Replace") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedButton(
+                            enabled = searchMatches.isNotEmpty() && !isReadOnly,
+                            onClick = {
+                                val range = searchMatches.getOrNull(safeIndex) ?: return@OutlinedButton
+                                val updated = tfValue.text.replaceRange(range.start, range.end, replaceQuery)
+                                history.recordEdit(updated)
+                                sourceHighlight = null
+                                tfValue = TextFieldValue(updated, TextRange(range.start + replaceQuery.length))
+                                onContentChange(updated)
+                            }
+                        ) {
+                            Text("Replace")
+                        }
+                        FilledTonalButton(
+                            enabled = searchMatches.isNotEmpty() && !isReadOnly,
+                            onClick = {
+                                val updated = tfValue.text.replace(searchQuery, replaceQuery, ignoreCase = !searchCaseSensitive)
                                 history.recordEdit(updated)
                                 sourceHighlight = null
                                 tfValue = TextFieldValue(updated, TextRange(0))
                                 onContentChange(updated)
                             }
+                        ) {
+                            Text("All")
                         }
-                    ) {
-                        Text("Replace All")
                     }
                 }
             }
@@ -466,7 +692,55 @@ fun NarutamaCodeEditor(
                 .fillMaxWidth()
         ) {
             val codeLineHeight = (fontSizeSp + 7).sp
-            Column(
+            var requestedLineJump by remember(relativePath) { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(relativePath, requestedLineJump) {
+        val targetLine = requestedLineJump ?: return@LaunchedEffect
+        val text = tfValue.text
+        val layout = textLayout
+        val line = targetLine.coerceIn(1, lineCount)
+        var lineStart = 0
+        repeat(line - 1) { lineStart = text.indexOf('\n', lineStart) + 1 }
+        val lineEnd = text.indexOf('\n', lineStart).let { if (it < 0) text.length else it }
+        sourceHighlight = TextRange(lineStart, lineEnd)
+        tfValue = tfValue.copy(selection = TextRange(lineStart), composition = null)
+        if (layout != null && lineStart <= layout.layoutInput.text.length) {
+            val cursor = layout.getCursorRect(lineStart)
+            verticalScroll.scrollTo(cursor.top.toInt().coerceIn(0, verticalScroll.maxValue))
+        }
+        requestedLineJump = null
+    }
+
+    if (showGoToLineDialog) {
+        AlertDialog(
+            onDismissRequest = { showGoToLineDialog = false },
+            title = { Text("Go to Line (1–$lineCount)") },
+            text = {
+                OutlinedTextField(
+                    value = goToLineInput,
+                    onValueChange = { goToLineInput = it.filter(Char::isDigit) },
+                    label = { Text("Line number") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = goToLineInput.toIntOrNull() != null,
+                    onClick = {
+                        goToLineInput.toIntOrNull()?.let { requestedLineJump = it }
+                        showGoToLineDialog = false
+                    }
+                ) { Text("Jump") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGoToLineDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    Column(
                 modifier = Modifier
                     .width(50.dp)
                     .fillMaxHeight()
@@ -517,10 +791,11 @@ fun NarutamaCodeEditor(
                 onTextLayout = { textLayout = it },
                 onValueChange = { newVal ->
                     if (!isReadOnly) {
-                        if (newVal.text != tfValue.text) sourceHighlight = null
-                        tfValue = newVal
-                        history.recordEdit(newVal.text)
-                        onContentChange(newVal.text)
+                        val processed = applySmartIndentIfNewline(tfValue, newVal, tabSpaces)
+                        if (processed.text != tfValue.text) sourceHighlight = null
+                        tfValue = processed
+                        history.recordEdit(processed.text)
+                        onContentChange(processed.text)
                     }
                 },
                 readOnly = isReadOnly,
@@ -584,4 +859,45 @@ fun NarutamaCodeEditor(
             }
         }
     }
+}
+
+private data class CodeOutlineSymbol(val kind: String, val name: String, val line: Int)
+
+private val KotlinJavaSymbolRegex = Regex("""^\s*(?:(?:public|private|protected|internal|open|abstract|sealed|data|override|suspend|inline|final|static)\s+)*(class|interface|object|enum\s+class|fun)\s+([A-Za-z_][A-Za-z0-9_]*)""")
+private val XmlComponentRegex = Regex("""<(activity|service|receiver|provider|application)\b[^>]*android:name="([^"]+)"""")
+
+private fun extractOutlineSymbols(text: String, language: EditorLanguage): List<CodeOutlineSymbol> {
+    if (text.length > 150_000) return emptyList()
+    val results = mutableListOf<CodeOutlineSymbol>()
+    text.lineSequence().forEachIndexed { idx, line ->
+        when (language) {
+            EditorLanguage.KOTLIN, EditorLanguage.JAVA, EditorLanguage.GRADLE -> {
+                KotlinJavaSymbolRegex.find(line)?.let { m ->
+                    results.add(CodeOutlineSymbol(m.groupValues[1], m.groupValues[2], idx + 1))
+                }
+            }
+            EditorLanguage.XML -> {
+                XmlComponentRegex.find(line)?.let { m ->
+                    results.add(CodeOutlineSymbol(m.groupValues[1], m.groupValues[2], idx + 1))
+                }
+            }
+            else -> Unit
+        }
+    }
+    return results
+}
+
+private fun applySmartIndentIfNewline(oldVal: TextFieldValue, newVal: TextFieldValue, tabSpaces: Int): TextFieldValue {
+    if (newVal.text.length != oldVal.text.length + 1) return newVal
+    val pos = newVal.selection.start
+    if (pos <= 0 || pos > newVal.text.length || newVal.text[pos - 1] != '\n') return newVal
+    val prevLineStart = newVal.text.lastIndexOf('\n', startIndex = (pos - 2).coerceAtLeast(0))
+        .let { if (it < 0) 0 else it + 1 }
+    val prevLine = newVal.text.substring(prevLineStart, pos - 1)
+    val baseIndent = prevLine.takeWhile { it == ' ' || it == '\t' }
+    val extra = if (prevLine.trimEnd().endsWith("{")) " ".repeat(tabSpaces) else ""
+    val indent = baseIndent + extra
+    if (indent.isEmpty()) return newVal
+    val updated = newVal.text.substring(0, pos) + indent + newVal.text.substring(pos)
+    return newVal.copy(text = updated, selection = TextRange(pos + indent.length))
 }

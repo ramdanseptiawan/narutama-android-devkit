@@ -1,3 +1,5 @@
+import java.util.zip.ZipFile
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose.compiler)
@@ -5,9 +7,51 @@ plugins {
 }
 
 val embeddedPayload = providers.gradleProperty("narutamaEmbeddedPayload").orNull?.let { file(it) }
-embeddedPayload?.let {
-    require(it.resolve("assets/narutama-embedded/payload.zip").isFile) { "Embedded runtime payload.zip is missing" }
-    require(it.resolve("jniLibs/arm64-v8a/libnarutama_python.so").isFile) { "Embedded ARM64 Python launcher is missing" }
+val runtimeSources = listOf("devkitd.py", "openai_agent.py").map { rootProject.file("runtime/bridge/$it") }
+val verifyEmbeddedRuntimePayload by tasks.registering {
+    description = "Checks the ARM64 runtime used by the installable Narutama APK."
+    inputs.property("embeddedPayloadPath", embeddedPayload?.absolutePath.orEmpty())
+    inputs.files(runtimeSources)
+    doLast {
+        val payload = checkNotNull(embeddedPayload) {
+            "Narutama requires a real ARM64 runtime. Set -PnarutamaEmbeddedPayload=/path/to/payload to package the APK."
+        }
+        val assets = payload.resolve("assets/narutama-embedded")
+        val native = payload.resolve("jniLibs/arm64-v8a")
+        val archive = assets.resolve("payload.zip")
+        val mappings = assets.resolve("native.tsv")
+        val missing = listOf(
+            archive, mappings, assets.resolve("version"),
+            native.resolve("libnarutama_python.so"), native.resolve("libnarutama_jvm_runner.so"),
+            native.resolve("libnarutama_aapt2.so")
+        ).filterNot { it.isFile && it.length() > 0 }
+        check(missing.isEmpty()) {
+            "ARM64 runtime is incomplete: ${missing.joinToString { it.relativeTo(payload).invariantSeparatorsPath }}."
+        }
+        val unmapped = mappings.readLines().mapNotNull { line ->
+            line.split('\t').getOrNull(2)?.takeUnless { native.resolve(it).isFile }
+        }.distinct()
+        check(unmapped.isEmpty()) { "ARM64 runtime is missing native files: ${unmapped.joinToString()}." }
+        ZipFile(archive).use { zip ->
+            val required = runtimeSources.map { it.name } + listOf("jdk/release", "sdk/platforms/android-36/android.jar")
+            val absent = required.filter { zip.getEntry(it)?.isDirectory != false }
+            check(absent.isEmpty()) { "ARM64 runtime archive is missing: ${absent.joinToString()}." }
+            val outdated = runtimeSources.filter { source ->
+                zip.getInputStream(zip.getEntry(source.name)).use { !it.readBytes().contentEquals(source.readBytes()) }
+            }
+            check(outdated.isEmpty()) {
+                "ARM64 runtime contains outdated ${outdated.joinToString { it.name }}. Re-run runtime/standalone/package_dev_payload.py."
+            }
+        }
+    }
+}
+tasks.matching {
+    it.name in setOf(
+        "packageDebug", "packageRelease", "packageDebugBundle", "packageReleaseBundle",
+        "assembleDebug", "assembleRelease", "bundleDebug", "bundleRelease"
+    )
+}.configureEach {
+    dependsOn(verifyEmbeddedRuntimePayload)
 }
 
 android {
@@ -15,24 +59,17 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "id.narutama.devkit"
+        applicationId = "id.narutama.devkit.standalone"
         minSdk = 31
         targetSdk = 36
         versionCode = 100
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("boolean", "EMBEDDED_RUNTIME", (embeddedPayload != null).toString())
-        if (embeddedPayload != null) {
-            ndk { abiFilters.add("arm64-v8a") }
-        }
+        ndk { abiFilters.add("arm64-v8a") }
     }
 
     buildTypes {
-        debug {
-            if (embeddedPayload != null) applicationIdSuffix = ".standalone"
-        }
         release {
-            if (embeddedPayload != null) applicationIdSuffix = ".standalone"
             isMinifyEnabled = true
             isShrinkResources = true
             // Local V1.0 verification builds sign with debug key unless external release keystore is supplied
@@ -51,27 +88,21 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
-        if (embeddedPayload != null) {
-            jniLibs.useLegacyPackaging = true
-            jniLibs.keepDebugSymbols.add("**/libnarutama_*.so")
-        }
+        jniLibs.useLegacyPackaging = true
+        jniLibs.keepDebugSymbols.add("**/libnarutama_*.so")
     }
 
+    androidResources.noCompress.add("zip")
     embeddedPayload?.let { payload ->
-        androidResources.noCompress.add("zip")
-        listOf("debug", "release").forEach { name ->
-            sourceSets.named(name) { manifest.srcFile("src/embedded/AndroidManifest.xml") }
-        }
         sourceSets.named("main") {
-            assets.srcDir(payload.resolve("assets"))
-            jniLibs.srcDir(payload.resolve("jniLibs"))
+            assets.directories.add(payload.resolve("assets").path)
+            jniLibs.directories.add(payload.resolve("jniLibs").path)
         }
     }
 }
@@ -93,7 +124,6 @@ dependencies {
     implementation(project(":core:terminal"))
     implementation(project(":core:designsystem"))
 
-    implementation(project(":feature:onboarding"))
     implementation(project(":feature:home"))
     implementation(project(":feature:projects"))
     implementation(project(":feature:workspace"))

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.provider.OpenableColumns
 import id.narutama.devkit.core.model.Project
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -14,6 +15,7 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.zip.ZipInputStream
 
 internal class ProjectStorage(private val context: Context, private val container: DevKitAppContainer) {
     private val folders = context.getSharedPreferences("project_folders", Context.MODE_PRIVATE)
@@ -54,6 +56,81 @@ internal class ProjectStorage(private val context: Context, private val containe
         }
     }
 
+    suspend fun importZip(zipUri: Uri): Project = withContext(Dispatchers.IO) {
+        val rawName = resolver.query(zipUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        } ?: "Imported Project"
+        val displayName = rawName.removeSuffix(".zip").ifBlank { "Imported Project" }
+        val projectId = UUID.randomUUID().toString()
+        val staging = File(context.filesDir, "embedded-devkit/imports/$projectId")
+        check(staging.mkdirs()) { "Could not stage the selected ZIP archive." }
+        val canonicalStaging = staging.canonicalFile
+        try {
+            val stream = resolver.openInputStream(zipUri) ?: error("Could not read the selected ZIP file.")
+            var totalBytes = 0L
+            var entryCount = 0
+            val maxBytes = 256L * 1024L * 1024L
+            val maxEntries = 10_000
+            stream.use { input ->
+                ZipInputStream(input).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        currentCoroutineContext().ensureActive()
+                        entryCount++
+                        require(entryCount <= maxEntries) { "ZIP archive exceeds the maximum file limit ($maxEntries)." }
+                        val entryName = entry.name.replace('\\', '/').trimStart('/')
+                        val segments = entryName.split('/').filter { it.isNotEmpty() }
+                        if (segments.isEmpty() || segments.any { it == "." || it == ".." || '\u0000' in it }) {
+                            error("ZIP archive contains an unsafe path: ${entry.name}")
+                        }
+                        if (segments.any { it in setOf(".git", ".gradle", "build", "local.properties", "__MACOSX") }) {
+                            zis.closeEntry()
+                            entry = zis.nextEntry
+                            continue
+                        }
+                        val outFile = File(canonicalStaging, segments.joinToString("/")).canonicalFile
+                        require(outFile.path.startsWith(canonicalStaging.path + File.separator)) {
+                            "Blocked Zip-Slip path traversal: ${entry.name}"
+                        }
+                        if (entry.isDirectory) {
+                            outFile.mkdirs()
+                        } else {
+                            outFile.parentFile?.mkdirs()
+                            outFile.outputStream().use { out ->
+                                val buf = ByteArray(8192)
+                                var read = zis.read(buf)
+                                while (read != -1) {
+                                    totalBytes += read
+                                    require(totalBytes <= maxBytes) { "ZIP archive exceeds the 256 MiB extraction safety limit." }
+                                    out.write(buf, 0, read)
+                                    read = zis.read(buf)
+                                }
+                            }
+                        }
+                        zis.closeEntry()
+                        entry = zis.nextEntry
+                    }
+                }
+            }
+            // If ZIP wrapped everything in a single top-level directory, unwrap it cleanly.
+            val topChildren = canonicalStaging.listFiles().orEmpty()
+            if (topChildren.size == 1 && topChildren[0].isDirectory) {
+                val inner = topChildren[0]
+                inner.listFiles().orEmpty().forEach { child ->
+                    child.renameTo(File(canonicalStaging, child.name))
+                }
+                inner.delete()
+            }
+            try {
+                container.runtimeBackend.registerImportedFolder(projectId, displayName)
+            } catch (_: IOException) {
+                container.runtimeBackend.registerImportedFolder(projectId, displayName)
+            }
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
     private suspend fun copyFolder(tree: Uri, id: String, target: File, visited: MutableSet<String>) {
         check(visited.add(id)) { "The selected provider returned a folder cycle." }
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
@@ -84,8 +161,7 @@ internal class ProjectStorage(private val context: Context, private val containe
     }
 
     fun workspaceRoot(project: Project): File {
-        val location = if (container.usesEmbeddedRuntime) "embedded-devkit/projects" else "sandbox_workspaces"
-        val parent = File(context.filesDir, location).canonicalFile
+        val parent = File(context.filesDir, "embedded-devkit/projects").canonicalFile
         val root = File(parent, project.id).canonicalFile
         require(root.parentFile == parent && root.isDirectory) { "Workspace files are unavailable." }
         return root

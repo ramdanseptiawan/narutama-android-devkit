@@ -52,12 +52,9 @@ fun AgentsManagerScreen(
     agents: List<AgentAdapterInfo>,
     activeProjectName: String?,
     contentPadding: PaddingValues = PaddingValues(16.dp),
-    onInstallAgent: (AgentId) -> Unit,
-    onToggleAuthReady: (AgentId, Boolean) -> Unit,
     onConfigureOpenAiAgent: () -> Unit,
     onLaunchAgentPty: (AgentId) -> Unit,
     modifier: Modifier = Modifier,
-    embeddedRuntime: Boolean = false
 ) {
     val forge = LocalForgeColors.current
 
@@ -81,7 +78,7 @@ fun AgentsManagerScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.Shield, contentDescription = null, tint = forge.amberWarning)
                         Spacer(Modifier.width(8.dp))
-                        Text("Same-UID & Cloud Context Transparency (AI-07 / AI-08)", style = MaterialTheme.typography.titleSmall)
+                        Text("Same-UID & Cloud Context Transparency", style = MaterialTheme.typography.titleSmall)
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
@@ -163,47 +160,32 @@ fun AgentsManagerScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    if (agent.installerState != InstallerState.READY) {
-                        Button(
-                            onClick = { onInstallAgent(agent.agentId) },
-                            enabled = !embeddedRuntime,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (embeddedRuntime) "Unavailable" else "Approve & Install", maxLines = 1)
+                    if (agent.installerState == InstallerState.READY) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Button(
+                                onClick = { onLaunchAgentPty(agent.agentId) },
+                                enabled = activeProjectName != null,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open PTY (${agent.agentId.cliBinary})", maxLines = 1)
+                            }
+                            if (activeProjectName == null) {
+                                Text(
+                                    "Open a project in Projects first to launch a PTY session.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.amberWarning
+                                )
+                            }
                         }
                     } else {
-                        Button(
-                            onClick = { onLaunchAgentPty(agent.agentId) },
-                            enabled = agent.agentId != AgentId.OPENAI_COMPATIBLE || activeProjectName != null,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (activeProjectName != null) "Open PTY (${agent.agentId.cliBinary})" else "Launch PTY",
-                                maxLines = 1
-                            )
-                        }
+                        Text("Unavailable in this build", modifier = Modifier.weight(1f))
                     }
 
                     if (agent.agentId == AgentId.OPENAI_COMPATIBLE) {
                         OutlinedButton(onClick = onConfigureOpenAiAgent) {
                             Text("Configure", maxLines = 1)
-                        }
-                    } else if (!embeddedRuntime && agent.agentId != AgentId.SHELL) {
-                        val isAuthed = agent.authState == AuthState.READY
-                        if (isAuthed) {
-                            OutlinedButton(onClick = { onToggleAuthReady(agent.agentId, false) }) {
-                                Text("Sign Out", maxLines = 1)
-                            }
-                        } else {
-                            FilledTonalButton(onClick = { onToggleAuthReady(agent.agentId, true) }) {
-                                Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Confirm Login", maxLines = 1)
-                            }
                         }
                     }
                 }

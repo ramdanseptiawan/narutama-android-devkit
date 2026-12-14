@@ -32,10 +32,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -585,14 +588,20 @@ private data class AccessoryKey(val label: String, val payload: ByteArray)
 private val TerminalSpecialKeys = listOf(
     AccessoryKey("ESC", byteArrayOf(0x1B)),
     AccessoryKey("TAB", byteArrayOf(0x09)),
+    AccessoryKey("RET", byteArrayOf(0x0D)),
+    AccessoryKey("BKSP", byteArrayOf(0x7F)),
     AccessoryKey("^C", byteArrayOf(0x03)),
     AccessoryKey("^D", byteArrayOf(0x04)),
     AccessoryKey("↑", "\u001B[A".toByteArray()),
     AccessoryKey("↓", "\u001B[B".toByteArray()),
     AccessoryKey("←", "\u001B[D".toByteArray()),
     AccessoryKey("→", "\u001B[C".toByteArray()),
+    AccessoryKey("HOME", "\u001B[H".toByteArray()),
+    AccessoryKey("END", "\u001B[F".toByteArray()),
     AccessoryKey("/", "/".toByteArray()),
-    AccessoryKey("-", "-".toByteArray())
+    AccessoryKey("-", "-".toByteArray()),
+    AccessoryKey("|", "|".toByteArray()),
+    AccessoryKey("~", "~".toByteArray())
 )
 
 @Composable
@@ -619,15 +628,24 @@ fun NarutamaTerminalView(
 
     var inputCommand by remember { mutableStateOf("") }
     var ctrlLatched by remember { mutableStateOf(false) }
+    var directKeyMode by remember { mutableStateOf(false) }
     var pendingMultilinePaste by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val isAtBottom by remember {
+        derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total == 0 || lastVisible >= total - 3
+        }
+    }
     val submitInput = {
         onSendBytes((inputCommand + "\r").toByteArray(Charsets.UTF_8))
         inputCommand = ""
     }
 
     LaunchedEffect(lines.size) {
-        if (lines.isNotEmpty()) {
-            listState.animateScrollToItem(lines.lastIndex)
+        if (lines.isNotEmpty() && isAtBottom) {
+            listState.scrollToItem(lines.lastIndex)
         }
     }
 
@@ -667,30 +685,53 @@ fun NarutamaTerminalView(
             .fillMaxSize()
             .background(Color(0xFF070A0F))
     ) {
-        // VT100/ANSI Viewport
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(12.dp),
+        // VT100/ANSI Viewport with Smart Auto-Scroll
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .onSizeChanged { size ->
-                    if (size.width > 0 && size.height > 0) {
-                        val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
-                        val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
-                        val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
-                        val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
-                        onResizeGrid(cols, rows)
-                    }
-                }
         ) {
-            items(lines.size) { idx ->
-                Text(
-                    text = lines[idx],
-                    fontFamily = NarutamaMonoFont,
-                    fontSize = fontSizeSp.sp,
-                    lineHeight = (fontSizeSp + 5).sp
-                )
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { size ->
+                        if (size.width > 0 && size.height > 0) {
+                            val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
+                            val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
+                            val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
+                            val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
+                            onResizeGrid(cols, rows)
+                        }
+                    }
+            ) {
+                items(lines.size) { idx ->
+                    Text(
+                        text = lines[idx],
+                        fontFamily = NarutamaMonoFont,
+                        fontSize = fontSizeSp.sp,
+                        lineHeight = (fontSizeSp + 5).sp
+                    )
+                }
+            }
+            if (!isAtBottom && lines.isNotEmpty()) {
+                Surface(
+                    onClick = { scope.launch { listState.animateScrollToItem(lines.lastIndex) } },
+                    shape = RoundedCornerShape(999.dp),
+                    color = forge.cyanBg,
+                    border = BorderStroke(1.dp, forge.cyanFocus),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                ) {
+                    Text(
+                        text = "↓ Bottom",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = forge.cyanFocus,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
 
@@ -810,6 +851,19 @@ fun NarutamaTerminalView(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Surface(
+                    onClick = { directKeyMode = !directKeyMode },
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (directKeyMode) forge.cyanBg else forge.elevatedCardBg,
+                    border = BorderStroke(1.dp, if (directKeyMode) forge.cyanFocus else forge.hairlineBorder)
+                ) {
+                    Text(
+                        text = if (directKeyMode) "TUI" else "Line",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (directKeyMode) forge.cyanFocus else forge.mutedText,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                    )
+                }
                 OutlinedTextField(
                     value = inputCommand,
                     onValueChange = { next ->
@@ -823,12 +877,24 @@ fun NarutamaTerminalView(
                                 return@OutlinedTextField
                             }
                         }
+                        if (directKeyMode) {
+                            if (next.isNotEmpty()) {
+                                onSendBytes(next.toByteArray(Charsets.UTF_8))
+                            } else if (inputCommand.isNotEmpty()) {
+                                onSendBytes(byteArrayOf(0x7F))
+                            }
+                            inputCommand = ""
+                            return@OutlinedTextField
+                        }
                         inputCommand = next
                     },
                     placeholder = {
                         Text(
-                            if (ctrlLatched) "Press letter for CTRL+<key>..."
-                            else "Send prompt or shell command to PTY...",
+                            when {
+                                ctrlLatched -> "Press letter for CTRL+<key>..."
+                                directKeyMode -> "Direct TUI keystroke mode..."
+                                else -> "Send prompt or shell command..."
+                            },
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont)
                         )
                     },

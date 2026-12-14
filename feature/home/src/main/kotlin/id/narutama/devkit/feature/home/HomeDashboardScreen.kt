@@ -21,7 +21,6 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.HealthAndSafety
-import androidx.compose.material.icons.filled.Science
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
@@ -46,7 +45,6 @@ import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.DoctorReport
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.RuntimeMode
-import id.narutama.devkit.core.model.StandaloneGateCheck
 
 @Composable
 fun HomeDashboardScreen(
@@ -55,16 +53,13 @@ fun HomeDashboardScreen(
     projects: List<Project>,
     recentArtifacts: List<Artifact>,
     doctorReport: DoctorReport?,
-    standaloneChecks: List<StandaloneGateCheck>,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onOpenWorkspace: (Project) -> Unit,
     onCreateProjectClick: () -> Unit,
     onCloneProjectClick: () -> Unit,
     onOpenAgentsClick: () -> Unit,
     onOpenEnvironmentClick: () -> Unit,
-    onOpenOnboardingClick: () -> Unit,
     onQuickBuildProject: (Project) -> Unit,
-    embeddedRuntime: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
@@ -86,18 +81,15 @@ fun HomeDashboardScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (embeddedRuntime) "Narutama Standalone" else "Narutama Android DevKit",
+                            text = "Narutama Standalone",
                             style = MaterialTheme.typography.headlineMedium,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = if (embeddedRuntime) "Build Android apps on this device" else "Local ARM64 Android IDE",
+                            text = "Build Android apps on this device",
                             style = MaterialTheme.typography.bodyMedium,
                             color = forge.mutedText
                         )
-                    }
-                    OutlinedButton(onClick = onOpenOnboardingClick) {
-                        Text(if (embeddedRuntime) "Toolchain" else "Setup Wizard")
                     }
                 }
 
@@ -173,14 +165,13 @@ fun HomeDashboardScreen(
                 Text("Toolchain & Artifact Status", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (embeddedRuntime) "JDK 17 · Gradle 9.1 · AGP 9.0.1 · SDK 36"
-                    else "JDK 17 · Gradle 8.9 · AGP 8.7.3 · SDK 35",
+                    text = "JDK 17 · Gradle 9.1 · AGP 9.0.1 · SDK 36",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "Verified Build Artifacts: ${recentArtifacts.size}",
+                    text = "Build artifacts: ${recentArtifacts.size}",
                     style = MaterialTheme.typography.labelLarge,
                     color = forge.emeraldVerified
                 )
@@ -196,7 +187,7 @@ fun HomeDashboardScreen(
                 FilledTonalButton(onClick = onOpenEnvironmentClick) {
                     Icon(Icons.Default.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Manage SDK Profiles & TLS Bridge")
+                    Text("Manage toolchain")
                 }
             }
         }
@@ -266,64 +257,6 @@ fun HomeDashboardScreen(
             }
         }
 
-        // V1.0 Standalone Runtime R&D Feasibility Gate Card (prd.md §6 V1.0; architecture.md §19)
-        if (!embeddedRuntime) item(span = { GridItemSpan(maxLineSpan) }) {
-            ForgeCard(accentBorder = forge.violetGit.copy(alpha = 0.45f)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.Science, contentDescription = null, tint = forge.violetGit)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            "V1.0 Standalone Runtime R&D Gate Report",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                    }
-                    StatusPill(
-                        label = "Companion Retained (Compliant)",
-                        fgColor = forge.violetGit,
-                        bgColor = forge.violetBg
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "Evaluated live against Android API 29+ W^X SELinux rules, ADR-010 (no targetSdk downgrade/root), and GPLv3 licensing:",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = forge.mutedText
-                )
-                Spacer(Modifier.height(10.dp))
-                standaloneChecks.forEach { gate ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${gate.id}: ${gate.title}",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                            Text(
-                                text = gate.technicalFinding,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = forge.mutedText
-                            )
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        StatusPill(
-                            label = gate.statusBadge,
-                            fgColor = if (gate.passed) forge.emeraldVerified else forge.amberWarning,
-                            bgColor = if (gate.passed) forge.emeraldBg else forge.amberBg
-                        )
-                    }
-                }
-            }
-        }
     }
 }
 

@@ -36,7 +36,8 @@ data class DevKitPreferences(
     val maxAiAutoFixIterations: Int = 2,
     val extremeResourceMode: Boolean = false,
     val gradleJdkMajor: Int? = null,
-    val buildOffline: Boolean = false
+    val buildOffline: Boolean = false,
+    val useGradleDaemon: Boolean = false
 ) {
     fun buildOptions(
         availableRamMiB: Long,
@@ -44,12 +45,12 @@ data class DevKitPreferences(
         processorCount: Int = Runtime.getRuntime().availableProcessors()
     ): BuildOptions {
         val cachedOnly = offline || buildOffline
-        if (lowResourceMode) return BuildOptions(1024, 1, cachedOnly, lowResourceProfile = true, jdkMajor = gradleJdkMajor)
-        if (!extremeResourceMode) return BuildOptions(gradleMaxHeapMiB, gradleMaxWorkers, cachedOnly, jdkMajor = gradleJdkMajor)
+        if (lowResourceMode) return BuildOptions(1024, 1, cachedOnly, lowResourceProfile = true, jdkMajor = gradleJdkMajor, useGradleDaemon = false)
+        if (!extremeResourceMode) return BuildOptions(gradleMaxHeapMiB, gradleMaxWorkers, cachedOnly, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
 
         val headroomMiB = maxOf(1024L, availableRamMiB / 6)
         val maxHeapMiB = (availableRamMiB - headroomMiB).coerceIn(512L, Int.MAX_VALUE.toLong()).toInt()
-        return BuildOptions(maxHeapMiB, processorCount.coerceAtLeast(1), cachedOnly, parallelProjects = true, jdkMajor = gradleJdkMajor)
+        return BuildOptions(maxHeapMiB, processorCount.coerceAtLeast(1), cachedOnly, parallelProjects = true, jdkMajor = gradleJdkMajor, useGradleDaemon = useGradleDaemon)
     }
 }
 
@@ -70,6 +71,7 @@ class DevKitPreferencesRepository(private val context: Context) {
         val EXTREME_RESOURCE_MODE = booleanPreferencesKey("extreme_resource_mode")
         val GRADLE_JDK_MAJOR = intPreferencesKey("gradle_jdk_major")
         val BUILD_OFFLINE = booleanPreferencesKey("build_offline")
+        val USE_GRADLE_DAEMON = booleanPreferencesKey("use_gradle_daemon")
         val LOCAL_ANALYTICS_OPT_IN = booleanPreferencesKey("local_analytics_opt_in")
     }
 
@@ -95,6 +97,7 @@ class DevKitPreferencesRepository(private val context: Context) {
             extremeResourceMode = prefs[Keys.EXTREME_RESOURCE_MODE] ?: false,
             gradleJdkMajor = prefs[Keys.GRADLE_JDK_MAJOR],
             buildOffline = prefs[Keys.BUILD_OFFLINE] ?: false,
+            useGradleDaemon = prefs[Keys.USE_GRADLE_DAEMON] ?: false,
             localAnalyticsOptIn = prefs[Keys.LOCAL_ANALYTICS_OPT_IN] ?: false
         )
     }
@@ -148,6 +151,10 @@ class DevKitPreferencesRepository(private val context: Context) {
 
     suspend fun setBuildOffline(enabled: Boolean) {
         context.devKitDataStore.edit { it[Keys.BUILD_OFFLINE] = enabled }
+    }
+
+    suspend fun setUseGradleDaemon(enabled: Boolean) {
+        context.devKitDataStore.edit { it[Keys.USE_GRADLE_DAEMON] = enabled }
     }
 
     suspend fun selectExtremeResourceMode() {

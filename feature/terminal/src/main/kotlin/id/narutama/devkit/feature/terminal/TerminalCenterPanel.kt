@@ -14,16 +14,15 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,13 +49,12 @@ fun TerminalCenterPanel(
     fontSizeSp: Int,
     showAccessoryBar: Boolean,
     openAiAgentAvailable: Boolean,
-    termuxInstalled: Boolean,
     onSelectSession: (TerminalId) -> Unit,
     onStartAgentSession: (AgentId) -> Unit,
     onStopActiveSession: (TerminalId) -> Unit,
     onSendBytes: (ByteArray) -> Unit,
     onResizeGrid: (Int, Int) -> Unit,
-    onOpenTermuxFallback: () -> Unit,
+    onCopiedTranscript: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
@@ -116,6 +114,7 @@ fun TerminalCenterPanel(
                         IconButton(
                             onClick = {
                                 clipboard.setText(AnnotatedString(SecretRedactor.redact(plainTranscript)))
+                                onCopiedTranscript()
                             }
                         ) {
                             Icon(Icons.Default.ContentCopy, contentDescription = "Copy sanitized transcript")
@@ -134,18 +133,6 @@ fun TerminalCenterPanel(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text("+ ${agent.cliBinary}", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
-                    if (termuxInstalled) {
-                        item {
-                            OutlinedButton(
-                                onClick = onOpenTermuxFallback,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Termux Fallback", style = MaterialTheme.typography.labelMedium)
-                            }
                         }
                     }
                 }

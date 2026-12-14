@@ -6,6 +6,26 @@
   "publicKeyId": "narutama-registry-root-2026-v1",
   "profiles": [
     {
+      "id": "agp90-api36-arm64",
+      "jdk": "21.0.5",
+      "jdkFallback": "17.0.13",
+      "gradle": "9.1.0",
+      "agp": "9.0.1",
+      "compileSdk": 36,
+      "buildTools": "36.0.0",
+      "aapt2OverrideRequired": true,
+      "offlineMavenSeedRecommended": true,
+      "gradleProperties": {
+        "org.gradle.jvmargs": "-Xmx2048m -Dfile.encoding=UTF-8",
+        "org.gradle.daemon": "false",
+        "org.gradle.parallel": "false",
+        "org.gradle.workers.max": "2",
+        "org.gradle.vfs.watch": "false",
+        "kotlin.compiler.execution.strategy": "in-process"
+      },
+      "status": "candidate"
+    },
+    {
       "id": "agp87-api35-arm64",
       "jdk": "17.0.13",
       "gradle": "8.9",

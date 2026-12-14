@@ -22,12 +22,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.FolderZip
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,9 +58,12 @@ import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
+import id.narutama.devkit.core.designsystem.TelemetryStatusBar
 import id.narutama.devkit.core.designsystem.TrustBadge
+import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectTemplate
+import id.narutama.devkit.core.model.RuntimeMode
 import id.narutama.devkit.core.model.TrustState
 
 @Composable
@@ -66,23 +72,32 @@ fun ProjectsScreen(
     errorBanner: String?,
     cloneInProgress: Boolean,
     cloneError: String?,
+    telemetry: DeviceTelemetry? = null,
+    runtimeMode: RuntimeMode = RuntimeMode.STANDALONE_RND,
+    lowResourceMode: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onCreateTemplate: (displayName: String, packageName: String, template: ProjectTemplate) -> Unit,
     onCloneHttps: (displayName: String, httpsUrl: String, branch: String?, accessToken: String?) -> Unit,
     onResetCloneError: () -> Unit,
-    onImportSafZipClick: () -> Unit,
     onExportSanitizedZipClick: (Project) -> Unit,
-    onChooseProjectFolder: ((Project) -> Unit)? = null,
-    onImportProjectFolder: (() -> Unit)? = null,
+    onChooseProjectFolder: (Project) -> Unit,
+    onImportProjectFolder: () -> Unit,
+    onImportProjectZip: () -> Unit = {},
     onOpenWorkspace: (Project) -> Unit,
+    onQuickBuildProject: (Project) -> Unit = {},
+    onRenameProject: (Project, String) -> Unit = { _, _ -> },
     onToggleTrust: (Project, TrustState) -> Unit,
     onDeleteProject: (Project, Boolean) -> Unit,
+    onOpenEnvironmentClick: () -> Unit = {},
+    onEnableLowResourceMode: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val forge = LocalForgeColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
     var showCloneDialog by rememberSaveable { mutableStateOf(false) }
     var trustReviewTarget by remember { mutableStateOf<Project?>(null) }
+    var renameTarget by remember { mutableStateOf<Project?>(null) }
+    var renameInput by remember { mutableStateOf("") }
     var deleteTarget by remember { mutableStateOf<Project?>(null) }
 
     if (showCreateDialog) {
@@ -144,6 +159,34 @@ fun ProjectsScreen(
         )
     }
 
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("Rename Project") },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    label = { Text("Display Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = renameInput.isNotBlank(),
+                    onClick = {
+                        onRenameProject(target, renameInput.trim())
+                        renameTarget = null
+                    }
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { renameTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
@@ -184,13 +227,50 @@ fun ProjectsScreen(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Projects & Canonical Workspaces", style = MaterialTheme.typography.headlineMedium)
+                Text("Narutama Projects", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    "Editor, Git, Gradle, and AI agents share a single canonical POSIX project root with zero hidden two-way sync (PRJ-03).",
+                    "Build, edit, inspect Git diffs, and run AI coding CLIs directly on your Android device.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = forge.mutedText
                 )
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                telemetry?.let { tel ->
+                    TelemetryStatusBar(
+                        telemetry = tel,
+                        runtimeMode = runtimeMode,
+                        onEnvironmentClick = onOpenEnvironmentClick
+                    )
+                    val needsWarning = !tel.isArm64Supported || tel.isLowMemoryWarning || tel.isLowStorageWarning ||
+                        !tel.thermalStatusLabel.equals("Nominal", ignoreCase = true)
+                    if (needsWarning) {
+                        ForgeCard(accentBorder = forge.amberWarning) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(Icons.Default.Warning, contentDescription = null, tint = forge.amberWarning)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Device Resource Notice", style = MaterialTheme.typography.titleSmall, color = forge.amberWarning)
+                                    val reasons = buildList {
+                                        if (!tel.isArm64Supported) add("Unsupported ABI (${tel.hostAbi}): ARM64 required")
+                                        if (tel.isLowMemoryWarning) add("Low available RAM (${tel.availableRamMiB} MiB)")
+                                        if (tel.isLowStorageWarning) add("Low free storage (${tel.freeStorageMiB / 1024} GiB)")
+                                        if (!tel.thermalStatusLabel.equals("Nominal", ignoreCase = true)) add("Thermal state: ${tel.thermalStatusLabel}")
+                                    }.joinToString(" · ")
+                                    Text(reasons, style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
+                                }
+                                if (!lowResourceMode && (tel.isLowMemoryWarning || !tel.thermalStatusLabel.equals("Nominal", ignoreCase = true))) {
+                                    FilledTonalButton(onClick = onEnableLowResourceMode) {
+                                        Text("Low-RAM Mode")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Button(onClick = { showCreateDialog = true }) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -201,23 +281,39 @@ fun ProjectsScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("Clone HTTPS")
                     }
-                    if (onImportProjectFolder != null) {
-                        OutlinedButton(onClick = onImportProjectFolder) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Import Folder")
-                        }
-                    } else {
-                        OutlinedButton(onClick = onImportSafZipClick) {
-                            Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Import ZIP")
-                        }
+                    OutlinedButton(onClick = onImportProjectFolder) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import Folder")
+                    }
+                    OutlinedButton(onClick = onImportProjectZip) {
+                        Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Import ZIP")
                     }
                 }
                 if (!errorBanner.isNullOrBlank()) {
                     ForgeCard(accentBorder = forge.coralError) {
                         Text(errorBanner, color = forge.coralError, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+
+        if (projects.isEmpty()) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                ForgeCard(accentBorder = forge.cyanFocus.copy(alpha = 0.45f)) {
+                    Text("Start Your First Android Workspace", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "Create a ready-to-build Kotlin/Compose or Java/XML app, clone an HTTPS Git repository, or import an existing Android project folder or ZIP archive.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = forge.mutedText
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { showCreateDialog = true }) { Text("Create Compose App") }
+                        OutlinedButton(onClick = { showCloneDialog = true }) { Text("Clone Repo") }
                     }
                 }
             }
@@ -270,21 +366,29 @@ fun ProjectsScreen(
                             Spacer(Modifier.width(6.dp))
                             Text("Open")
                         }
-                        FilledTonalButton(onClick = { trustReviewTarget = proj }) {
+                        FilledTonalButton(onClick = { onQuickBuildProject(proj) }) {
+                            Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Build")
+                        }
+                        OutlinedButton(onClick = { trustReviewTarget = proj }) {
                             Icon(Icons.Default.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text("Trust")
                         }
                     }
                     Row {
-                        if (onChooseProjectFolder != null) {
-                            IconButton(onClick = { onChooseProjectFolder(proj) }) {
-                                Icon(Icons.Default.FolderOpen, contentDescription = "Choose project and APK folder")
-                            }
-                        } else {
-                            IconButton(onClick = { onExportSanitizedZipClick(proj) }) {
-                                Icon(Icons.Default.Archive, contentDescription = "Export sanitized project ZIP")
-                            }
+                        IconButton(onClick = {
+                            renameInput = proj.displayName
+                            renameTarget = proj
+                        }) {
+                            Icon(Icons.Default.Edit, contentDescription = "Rename project")
+                        }
+                        IconButton(onClick = { onChooseProjectFolder(proj) }) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = "Link output folder for ZIP & APKs")
+                        }
+                        IconButton(onClick = { onExportSanitizedZipClick(proj) }) {
+                            Icon(Icons.Default.Archive, contentDescription = "Export sanitized project ZIP")
                         }
                         IconButton(onClick = { deleteTarget = proj }) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = "Delete project", tint = forge.coralError)
@@ -312,7 +416,7 @@ private fun CreateTemplateDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Create Certified Fixture Project (PRJ-01)") },
+        title = { Text("Create New Project") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -330,7 +434,7 @@ private fun CreateTemplateDialog(
                     supportingText = {
                         Text(
                             pkgValidation.exceptionOrNull()?.message
-                                ?: "Validated for AGP 8.7.3 + API 35 ARM64 baseline."
+                                ?: "Configured for AGP 9.0.1 · Gradle 9.1 · SDK 36 ARM64."
                         )
                     },
                     singleLine = true,
@@ -392,7 +496,7 @@ private fun CloneHttpsDialog(
 
     AlertDialog(
         onDismissRequest = { if (!inProgress) onDismiss() },
-        title = { Text("Clone HTTPS Git Repository (PRJ-02)") },
+        title = { Text("Clone HTTPS Git Repository") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
