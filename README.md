@@ -12,8 +12,9 @@
 ![ABI](https://img.shields.io/badge/ABI-arm64--v8a%20%7C%2016%20KB%20ELF-0EA5E9)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.3.20%20%7C%20Compose-7F52FF?logo=kotlin&logoColor=white)
 ![Gradle](https://img.shields.io/badge/Toolchain-JDK%2017%20%7C%20Gradle%209.1%20%7C%20AGP%209.0.1-02303A?logo=gradle&logoColor=white)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-[Overview](#overview) · [Architecture](#system-architecture) · [Key Capabilities](#key-capabilities) · [Interface Preview](#interface-preview) · [Building](#building-the-standalone-apk) · [Quality Gates](#code-quality--verification)
+[Overview](#overview) · [Download & Specs](#download--system-requirements) · [Architecture](#system-architecture) · [Key Capabilities](#key-capabilities) · [Interface Preview](#interface-preview) · [Building](#building-the-standalone-apk) · [License](#license--attribution)
 
 </div>
 
@@ -24,6 +25,25 @@
 **Narutama Android DevKit** is an adaptive, production-oriented Kotlin and Jetpack Compose mobile IDE that enables developers to create, clone, edit, compile, inspect Git diffs, deploy, and collaborate with real multi-provider AI coding CLIs—directly on **unrooted ARM64 Android devices** across phones, foldables, tablets, and Samsung DeX.
 
 Unlike bridge-based mobile coding tools that depend on external companion apps or loopback HTTP/WebSocket daemons, Narutama ships a **pure Kotlin in-process standalone runtime** (`StandaloneRuntimeBackend`) backed by a 16 KB-aligned JNI POSIX PTY bridge (`libnarutama_pty.so`), an offline-first ARM64 Gradle build engine, and W^X-compliant native launchers for OpenJDK HotSpot and glibc-linked AI CLIs (`agy`, `claude`, `codex`, `opencode`, in-process `api-agent`, and POSIX `bash`).
+
+---
+
+## Download & System Requirements
+
+Pre-built 16 KB-aligned ARM64 standalone APKs and SHA-256 checksums are published under **[GitHub Releases](https://github.com/ramdanseptiawan/narutama-android-devkit/releases)**.
+
+| Requirement | Minimum | Recommended / Reference Hardware |
+|---|---|---|
+| **Architecture** | `arm64-v8a` (64-bit ARM) | ARMv8.1+ with LSE atomics (`HWCAP_ATOMICS`, required for `agy`) |
+| **Android OS** | Android 12 (API 31) · No Root | Android 14–16 (API 34–36, 16 KB page-size ready) |
+| **Memory (RAM)** | 6 GB RAM (enable `1 GiB / 1 worker` budget in Settings) | 8–12 GB+ RAM (e.g., **Samsung Galaxy S23 Ultra** Phone & Samsung DeX) |
+| **Free Storage** | 4 GB free internal storage | 6 GB+ free (standalone JDK 17, SDK 36, Gradle & local Maven cache) |
+| **Network** | Fully offline after first cache warm for bundled templates | Internet required only for BYOA/BYOK cloud LLMs, Git remotes, or new dependencies |
+
+> **Verify download integrity before installing:**
+> ```sh
+> shasum -a 256 -c Narutama-Standalone-ARM64-v1.0.0.apk.sha256
+> ```
 
 ---
 
@@ -366,3 +386,11 @@ Inspect module-level Android Lint reports at `<module>/build/reports/lint-result
 | [Threat Model & Trust (`docs/security/threat-model-and-trust.md`)](docs/security/threat-model-and-trust.md) | Security boundaries, trust gates, and credential isolation model |
 | [Compatibility Matrix (`docs/compatibility/support-matrix.md`)](docs/compatibility/support-matrix.md) | Honest Compatibility Policy and runtime verification matrix |
 | [Third-Party Notices (`docs/licenses/third-party-notices.md`)](docs/licenses/third-party-notices.md) | Open-source licenses and bundled component attributions |
+
+---
+
+## License & Attribution
+
+Narutama Android DevKit is licensed under the **[Apache License 2.0](LICENSE)** — Copyright 2026 **Ramdan Septiawan**.
+
+Redistributions and derivative works must retain the copyright notice and the attribution statement in [`NOTICE`](NOTICE). Third-party libraries, bundled fonts, and standalone ARM64 runtime components retain their respective upstream licenses as listed in [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md).

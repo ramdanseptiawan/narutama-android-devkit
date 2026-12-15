@@ -1,0 +1,14 @@
+Narutama Android DevKit
+Copyright 2026 Ramdan Septiawan
+
+This product includes software developed by Ramdan Septiawan
+(https://github.com/ramdanseptiawan/narutama-android-devkit).
+
+Original application code, adaptive Compose workbench, pure Kotlin
+in-process standalone runtime orchestration, and the clean-room
+VT100/ANSI terminal emulator are licensed under the Apache License,
+Version 2.0.
+
+Third-party libraries, bundled typography, and standalone ARM64 runtime
+components retain their respective upstream licenses as documented in
+docs/licenses/third-party-notices.md.
