@@ -5,14 +5,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import androidx.annotation.StringRes
 import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.core.content.edit
 import id.narutama.devkit.core.database.EditorDraftRecord
 import id.narutama.devkit.core.model.AgentAdapterInfo
 import id.narutama.devkit.core.model.AgentId
 import id.narutama.devkit.core.model.Artifact
+import id.narutama.devkit.core.model.BuildPhaseProgress
 import id.narutama.devkit.core.model.BuildSigning
 import id.narutama.devkit.core.model.BuildTask
 import id.narutama.devkit.core.model.DevKitException
@@ -22,9 +25,12 @@ import id.narutama.devkit.core.model.FileAction
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.FileSnapshot
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
+import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
+import id.narutama.devkit.core.model.WirelessAdbSummary
 import id.narutama.devkit.core.model.InstalledComponent
 import id.narutama.devkit.core.model.InstallerState
 import id.narutama.devkit.core.model.JobEvent
@@ -46,6 +52,7 @@ import id.narutama.devkit.core.model.TerminalSessionState
 import id.narutama.devkit.core.model.ToolchainProfile
 import id.narutama.devkit.core.model.TrustState
 import id.narutama.devkit.core.common.SecretRedactor
+import id.narutama.devkit.core.common.verifyStagedApk
 import id.narutama.devkit.core.preferences.DevKitPreferences
 import id.narutama.devkit.core.preferences.DevKitThemeMode
 import id.narutama.devkit.core.runtimeapi.TerminalConnection
@@ -53,6 +60,15 @@ import id.narutama.devkit.core.terminal.VtAnsiTerminalBuffer
 import id.narutama.devkit.feature.workspace.OpenEditorTab
 import id.narutama.devkit.feature.workspace.WorkspacePhoneTab
 import kotlinx.coroutines.Job
+import id.narutama.devkit.core.common.BuildLogLocation
+import id.narutama.devkit.core.editor.ProjectSymbolIndex
+import id.narutama.devkit.core.runtimetermux.mcp.LocalWorkspaceMcpContextProvider
+import id.narutama.devkit.core.runtimetermux.mcp.LocalWorkspaceMcpServer
+import id.narutama.devkit.core.runtimetermux.mcp.McpBuildDiagnosticItem
+import id.narutama.devkit.core.runtimetermux.mcp.McpGitStatusSnapshot
+import id.narutama.devkit.core.runtimetermux.mcp.McpProjectModelSnapshot
+import id.narutama.devkit.core.security.CompanionPackInspection
+import id.narutama.devkit.core.security.CompanionToolingPackVerifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -75,22 +91,30 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class DebugApkInstall(val intent: Intent, val packageName: String, val stagedFile: File)
 
-enum class TopLevelDestination(val title: String) {
-    PROJECTS("Projects"),
-    WORKSPACE("IDE"),
-    AGENTS("AI CLI"),
-    ENVIRONMENT("Env"),
-    SETTINGS("Settings")
+enum class TopLevelDestination(@param:StringRes val titleRes: Int) {
+    PROJECTS(R.string.nav_projects),
+    WORKSPACE(R.string.nav_workspace),
+    AGENTS(R.string.nav_agents),
+    ENVIRONMENT(R.string.nav_environment),
+    SETTINGS(R.string.nav_settings)
 }
 
 data class DevKitUiState(
     val isReady: Boolean = false,
     val runtimeStartupError: String? = null,
+    val runtimeStartupProgress: RuntimeStartupProgress = RuntimeStartupProgress(
+        phaseTitle = "Initializing ARM64 Runtime",
+        detail = "Checking bundled OpenJDK, Gradle, and Android SDK",
+        progressFraction = null
+    ),
     val currentDestination: TopLevelDestination = TopLevelDestination.PROJECTS,
     val requestedWorkspaceTab: WorkspacePhoneTab? = null,
     val preferences: DevKitPreferences = DevKitPreferences(),
     val activeRuntimeMode: RuntimeMode = RuntimeMode.STANDALONE_RND,
     val telemetry: DeviceTelemetry,
+    val phantomProcessAtRisk: Boolean = false,
+    val phantomProcessStatus: String? = null,
+    val phantomProcessDetail: String? = null,
     val statusSnackbarMessage: String? = null,
     val cloneInProgress: Boolean = false,
     val cloneError: String? = null,
@@ -113,9 +137,14 @@ data class DevKitUiState(
     val gitDiff: GitDiff? = null,
     val gitBranches: GitBranchesInfo? = null,
     val gitCommits: List<GitCommitSummary> = emptyList(),
+    val gitCheckpoints: List<GitCheckpoint> = emptyList(),
+    val gitStashes: List<GitStashEntry> = emptyList(),
+    val sshPublicKey: String? = null,
     val searchResults: List<ProjectSearchMatch> = emptyList(),
     val searchInProgress: Boolean = false,
     val logcatLines: List<String> = emptyList(),
+    val wirelessAdb: WirelessAdbSummary = WirelessAdbSummary(),
+    val buildPhaseProgress: BuildPhaseProgress? = null,
     val activeJob: JobSnapshot? = null,
     val activeBuildProjectName: String? = null,
     val queuedBuilds: List<QueuedBuild> = emptyList(),
@@ -125,7 +154,11 @@ data class DevKitUiState(
     val terminalSessions: List<TerminalSession> = emptyList(),
     val activeTerminalId: TerminalId? = null,
     val terminalRenderedLines: List<AnnotatedString> = emptyList(),
-    val terminalPlainTranscript: String = ""
+    val terminalPlainTranscript: String = "",
+    val mcpServerEnabled: Boolean = false,
+    val mcpEndpointUrl: String = "",
+    val companionPacks: List<CompanionPackInspection> = emptyList(),
+    val projectSymbols: List<Pair<String, BuildLogLocation>> = emptyList()
 )
 
 class DevKitMainViewModel(
@@ -143,11 +176,71 @@ class DevKitMainViewModel(
     private var runtimeStartup: Job? = null
     private var ptyRefreshJob: Job? = null
     private var searchJob: Job? = null
+    private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
+    private val projectSymbolIndex = ProjectSymbolIndex()
+    private val localMcpServer by lazy {
+        LocalWorkspaceMcpServer(
+            object : LocalWorkspaceMcpContextProvider {
+                override fun getProjectModel(): McpProjectModelSnapshot? {
+                    val proj = _uiState.value.activeProject ?: return null
+                    val bm = _uiState.value.buildModel
+                    return McpProjectModelSnapshot(
+                        displayName = proj.displayName,
+                        packageName = proj.packageName,
+                        profileId = proj.profileId,
+                        modules = bm?.modules?.map { it.path }?.ifEmpty { listOf(":app") } ?: listOf(":app"),
+                        variants = bm?.modules?.flatMap { mod -> mod.variants.map { it.name } }?.distinct()?.ifEmpty { listOf("debug", "release") } ?: listOf("debug", "release")
+                    )
+                }
+
+                override fun getBuildDiagnostics(): List<McpBuildDiagnosticItem> =
+                    _uiState.value.activeJob?.diagnostics.orEmpty().map { d ->
+                        McpBuildDiagnosticItem(
+                            file = null,
+                            line = null,
+                            column = null,
+                            category = d.category.name,
+                            summary = d.summary,
+                            excerpt = d.matchedExcerpt
+                        )
+                    }
+
+                override fun getLogcatErrors(limit: Int): List<String> =
+                    _uiState.value.logcatLines
+                        .filter { it.contains(" E/") || it.contains("FATAL") || it.contains("Exception") }
+                        .takeLast(limit)
+
+                override fun getGitStatus(): McpGitStatusSnapshot? {
+                    val st = _uiState.value.gitStatus ?: return null
+                    return McpGitStatusSnapshot(
+                        branch = st.branch,
+                        modifiedPaths = st.changes.filter { it.changeType.code == "M" }.map { it.relativePath },
+                        stagedPaths = st.changes.filter { it.staged }.map { it.relativePath },
+                        untrackedPaths = st.changes.filter { it.changeType.code == "?" || it.changeType.code == "A" }.map { it.relativePath }
+                    )
+                }
+
+                override fun createCheckpoint(label: String?): String {
+                    createGitCheckpoint()
+                    return "refs/narutama/checkpoints/${System.currentTimeMillis()}-${label ?: "mcp"}"
+                }
+            }
+        )
+    }
 
     private val _uiState = MutableStateFlow(
-        DevKitUiState(
-            telemetry = telemetryReader.readDeviceTelemetry()
-        )
+        run {
+            val phantom = telemetryReader.probePhantomProcessRisk()
+            val packs = runCatching { CompanionToolingPackVerifier.discoverVerifiedPacks(appContext) }.getOrDefault(emptyList())
+            DevKitUiState(
+                telemetry = telemetryReader.readDeviceTelemetry(),
+                phantomProcessAtRisk = phantom.atRisk,
+                phantomProcessStatus = phantom.statusLabel,
+                phantomProcessDetail = phantom.detail,
+                sshPublicKey = container.gitCredentialVault.readSshPublicKey(),
+                companionPacks = packs
+            )
+        }
     )
     val uiState: StateFlow<DevKitUiState> = _uiState.asStateFlow()
 
@@ -173,6 +266,26 @@ class DevKitMainViewModel(
             }
         }
         viewModelScope.launch {
+            container.wirelessAdbManager.state.collect { adb ->
+                _uiState.update {
+                    it.copy(
+                        wirelessAdb = WirelessAdbSummary(
+                            statusLabel = adb.status.label,
+                            isConnected = adb.status == id.narutama.devkit.core.runtimetermux.adb.WirelessAdbConnectionStatus.CONNECTED,
+                            isPaired = adb.isPaired,
+                            discoveredPairingPort = adb.discoveredPairingPort,
+                            discoveredConnectPort = adb.discoveredConnectPort,
+                            connectedEndpoint = adb.connectedEndpoint,
+                            lastMessage = adb.lastMessage
+                        )
+                    )
+                }
+            }
+        }
+        thermalListener = telemetryReader.registerThermalListener {
+            _uiState.update { it.copy(telemetry = telemetryReader.readDeviceTelemetry()) }
+        }
+        viewModelScope.launch {
             container.builds.state.collect { build ->
                 _uiState.update { current ->
                     val resetAiFixes = build.snapshot?.status == JobStatus.SUCCEEDED &&
@@ -182,6 +295,7 @@ class DevKitMainViewModel(
                         activeBuildProjectName = build.projectName,
                         queuedBuilds = build.pending,
                         jobEvents = build.events,
+                        buildPhaseProgress = build.phaseProgress,
                         artifacts = build.artifacts?.takeIf { build.snapshot?.projectId == current.activeProject?.id }
                             ?: current.artifacts,
                         aiFixIterationsUsed = if (resetAiFixes) 0 else current.aiFixIterationsUsed
@@ -228,7 +342,9 @@ class DevKitMainViewModel(
 
     private suspend fun loadInitialState() {
         runCatching {
-            container.prepareRuntime()
+            container.prepareRuntime { progress ->
+                _uiState.update { it.copy(runtimeStartupProgress = progress) }
+            }
             val projects = backend.listProjects()
             val profiles = backend.listProfiles()
             val capabilities = backend.capabilities()
@@ -408,7 +524,7 @@ class DevKitMainViewModel(
                 _uiState.update {
                     if (it.activeProject?.id != proj.id) it else {
                         val updatedTabs = it.openEditorTabs + tab
-                        savedTabPrefs.edit().putString(proj.id, updatedTabs.joinToString("\n") { t -> t.relativePath }).apply()
+                        savedTabPrefs.edit { putString(proj.id, updatedTabs.joinToString("\n") { t -> t.relativePath }) }
                         it.copy(
                             openEditorTabs = updatedTabs,
                             activeEditorTabPath = tab.relativePath
@@ -464,7 +580,7 @@ class DevKitMainViewModel(
         _uiState.update { st ->
             val nextTabs = st.openEditorTabs.filterNot { it.relativePath == relativePath }
             st.activeProject?.let { proj ->
-                savedTabPrefs.edit().putString(proj.id, nextTabs.joinToString("\n") { t -> t.relativePath }).apply()
+                savedTabPrefs.edit { putString(proj.id, nextTabs.joinToString("\n") { t -> t.relativePath }) }
             }
             val nextActive = if (st.activeEditorTabPath == relativePath) {
                 nextTabs.lastOrNull()?.relativePath
@@ -723,9 +839,118 @@ class DevKitMainViewModel(
         val gd = backend.gitDiff(projectId)
         val gb = runCatching { backend.gitBranches(projectId) }.getOrNull()
         val gl = runCatching { backend.gitLog(projectId, 25) }.getOrDefault(emptyList())
+        val gc = runCatching { backend.gitListCheckpoints(projectId) }.getOrDefault(emptyList())
+        val stashes = runCatching { backend.gitListStashes(projectId) }.getOrDefault(emptyList())
         _uiState.update {
             if (it.activeProject?.id != projectId) it
-            else it.copy(workspaceFilesFlat = flat, gitStatus = gs, gitDiff = gd, gitBranches = gb, gitCommits = gl)
+            else it.copy(
+                workspaceFilesFlat = flat,
+                gitStatus = gs,
+                gitDiff = gd,
+                gitBranches = gb,
+                gitCommits = gl,
+                gitCheckpoints = gc,
+                gitStashes = stashes
+            )
+        }
+    }
+
+    fun createGitCheckpoint() {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                val cp = backend.gitCreateCheckpoint(proj.id, "manual")
+                refreshGitAndTree(proj.id)
+                postMessage(if (cp != null) "Saved Git checkpoint '${cp.label}'." else "Repository has no Git history yet.")
+            }.onFailure { postMessage("Checkpoint failed: ${it.message}") }
+        }
+    }
+
+    fun recoverGitCheckpoint(refName: String) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                val branch = backend.gitCreateRecoveryBranch(proj.id, refName)
+                refreshGitAndTree(proj.id)
+                postMessage("Recovery branch '$branch' is in the Git branch menu. Save or stash your edits before switching.")
+            }.onFailure { postMessage("Could not create recovery branch: ${it.message}") }
+        }
+    }
+
+    fun acceptGitHunk(patch: String) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitApplyHunk(proj.id, patch, stageOnly = true, reverse = false)
+                refreshGitAndTree(proj.id)
+                postMessage("Staged selected hunk.")
+            }.onFailure { postMessage("Accept hunk failed: ${it.message}") }
+        }
+    }
+
+    fun discardGitHunk(patch: String) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitApplyHunk(proj.id, patch, stageOnly = false, reverse = true)
+                refreshGitAndTree(proj.id)
+                postMessage("Discarded selected hunk.")
+            }.onFailure { postMessage("Discard hunk failed: ${it.message}") }
+        }
+    }
+
+    fun stashSaveGit() {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitStashSave(proj.id, "Narutama stash")
+                refreshGitAndTree(proj.id)
+                postMessage("Changes stashed.")
+            }.onFailure { postMessage("Git stash failed: ${it.message}") }
+        }
+    }
+
+    fun stashPopGit() {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitStashPop(proj.id)
+                refreshGitAndTree(proj.id)
+                postMessage("Restored latest stash.")
+            }.onFailure { postMessage("Git stash pop failed: ${it.message}") }
+        }
+    }
+
+    fun unshallowGit() {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitUnshallow(proj.id)
+                refreshGitAndTree(proj.id)
+                postMessage("Fetched full Git history (unshallowed).")
+            }.onFailure { postMessage("Unshallow failed: ${it.message}") }
+        }
+    }
+
+    fun resolveGitConflict(relativePath: String, keepOurs: Boolean) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            runCatching {
+                backend.gitResolveConflict(proj.id, relativePath, keepOurs)
+                reloadTabFromDisk(relativePath)
+                refreshGitAndTree(proj.id)
+                postMessage("Resolved ${relativePath.substringAfterLast('/')} (${if (keepOurs) "ours" else "theirs"}).")
+            }.onFailure { postMessage("Conflict resolve failed: ${it.message}") }
+        }
+    }
+
+    fun ensureEd25519SshKey() {
+        viewModelScope.launch {
+            runCatching {
+                val pubKey = container.standaloneBackend.generateEd25519SshKey()
+                _uiState.update { it.copy(sshPublicKey = pubKey) }
+                postMessage("Ed25519 SSH key ready. Copy it to GitHub/GitLab SSH keys.")
+            }.onFailure { postMessage("SSH key generation failed: ${it.message}") }
         }
     }
 
@@ -846,12 +1071,12 @@ class DevKitMainViewModel(
         }
     }
 
-    fun cloneHttpsProject(name: String, url: String, branch: String?, accessToken: String?) {
+    fun cloneHttpsProject(name: String, url: String, branch: String?, accessToken: String?, shallow: Boolean = true) {
         if (_uiState.value.cloneInProgress) return
         _uiState.update { it.copy(cloneInProgress = true, cloneError = null) }
         viewModelScope.launch {
             try {
-                val cloned = backend.cloneHttpsProject(name, url, "agp90-api36-arm64", branch, accessToken)
+                val cloned = backend.cloneHttpsProject(name, url, "agp90-api36-arm64", branch, accessToken, shallow)
                 val projects = backend.listProjects()
                 _uiState.update { it.copy(projects = projects) }
                 openProjectInIde(cloned)
@@ -982,7 +1207,7 @@ class DevKitMainViewModel(
         val project = state.activeProject ?: return
         val model = state.buildModel ?: return
         if (model.stale || target !in debugTargets(model)) return
-        runTargets.edit().putString(project.id, "${target.module}/${target.variant}").apply()
+        runTargets.edit { putString(project.id, "${target.module}/${target.variant}") }
         _uiState.update { it.copy(runTarget = target) }
     }
 
@@ -1060,22 +1285,96 @@ class DevKitMainViewModel(
     }
 
     fun refreshLogcat() {
-        val pkg = _uiState.value.activeProject?.packageName.orEmpty()
+        val project = _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            val lines = withContext(Dispatchers.IO) {
-                runCatching {
-                    val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "300")
-                        .redirectErrorStream(true)
-                        .start()
-                    val all = proc.inputStream.bufferedReader().readLines()
-                    proc.waitFor()
-                    val filtered = if (pkg.isNotBlank()) {
-                        all.filter { it.contains(pkg, ignoreCase = true) || it.contains("AndroidRuntime") || it.contains("FATAL") }
-                    } else all
-                    (filtered.ifEmpty { all }).takeLast(250).map(SecretRedactor::redact)
-                }.getOrElse { listOf("Logcat unavailable on this device: ${it.message}") }
+            val lines = if (container.wirelessAdbManager.isConnected()) {
+                container.wirelessAdbManager.readTargetLogcat(project.packageName, maxLines = 250)
+                    .getOrElse { listOf(it.message ?: "Target Logcat unavailable.") }
+            } else {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        val proc = ProcessBuilder("logcat", "-d", "-v", "time", "-t", "250", "--pid=${android.os.Process.myPid()}")
+                            .redirectErrorStream(true).start()
+                        val output = proc.inputStream.bufferedReader().useLines { rows ->
+                            rows.map(SecretRedactor::redact).toList()
+                        }
+                        proc.waitFor()
+                        listOf("Narutama IDE logs only. Connect Wireless ADB for target logs.") + output
+                    }.getOrElse { listOf("Logcat unavailable on this device: ${it.message}") }
+                }
             }
-            _uiState.update { it.copy(logcatLines = lines) }
+            _uiState.update { if (it.activeProject?.id == project.id) it.copy(logcatLines = lines) else it }
+        }
+    }
+
+    fun startWirelessAdbDiscovery() {
+        container.wirelessAdbManager.startDiscovery()
+    }
+
+    fun openWirelessAdbPairingNotification() {
+        container.wirelessAdbManager.startDiscovery()
+        WirelessAdbPairingNotification.showPairingPromptAndOpenDevOptions(
+            context = appContext,
+            discoveredPort = container.wirelessAdbManager.state.value.discoveredPairingPort
+        )
+    }
+
+    fun pairWirelessAdb(code: String, port: Int?) {
+        viewModelScope.launch {
+            val res = container.wirelessAdbManager.pair(code, port)
+            postMessage(res.getOrElse { it.message ?: "Wireless ADB pairing failed" })
+        }
+    }
+
+    fun connectWirelessAdb(port: Int?) {
+        viewModelScope.launch {
+            val res = container.wirelessAdbManager.connect(port)
+            postMessage(res.map { "Connected to Wireless ADB ($it)" }.getOrElse { it.message ?: "Wireless ADB connect failed" })
+        }
+    }
+
+    fun disconnectWirelessAdb() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.wirelessAdbManager.disconnect()
+            postMessage("Wireless ADB disconnected.")
+        }
+    }
+
+    fun runArtifactViaAdb(artifact: Artifact) {
+        if (!container.wirelessAdbManager.isConnected()) {
+            installArtifactApk(artifact)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val message = withContext(Dispatchers.IO) {
+                    val staged = stageApk(artifact)
+                    try {
+                        verifyStagedApk(staged, artifact)
+                        val pkg = readArchivePackageName(staged) ?: error("Cannot read APK package.")
+                        container.wirelessAdbManager.installAndLaunchApk(staged, pkg).getOrThrow()
+                    } finally {
+                        staged.delete()
+                    }
+                }
+                postMessage(message)
+                refreshLogcat()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postMessage("Wireless ADB run failed: ${e.message}")
+            }
+        }
+    }
+
+    private suspend fun stageApk(artifact: Artifact): File {
+        val directory = File(appContext.cacheDir, "staged_apks").apply { mkdirs() }
+        val staged = File.createTempFile("install-", ".apk", directory)
+        try {
+            return backend.stageArtifactToLocalFile(artifact.id, staged)
+        } catch (e: Exception) {
+            staged.delete()
+            throw e
         }
     }
 
@@ -1085,6 +1384,10 @@ class DevKitMainViewModel(
 
     fun setUseGradleDaemon(enabled: Boolean) {
         viewModelScope.launch { container.preferencesRepository.setUseGradleDaemon(enabled) }
+    }
+
+    fun setHapticsEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.preferencesRepository.setHapticsEnabled(enabled) }
     }
 
     fun exportDiagnosticsToUri(uri: Uri) {
@@ -1196,10 +1499,8 @@ class DevKitMainViewModel(
         }
 
         _debugApkInstall.value = withContext(Dispatchers.IO) {
-            val directory = File(appContext.cacheDir, "staged_apks").apply { mkdirs() }
-            val staged = File.createTempFile("debug-", ".apk", directory)
+            val staged = stageApk(apk)
             try {
-                backend.stageArtifactToLocalFile(apk.id, staged)
                 val installer = container.exportAndInstaller.buildVerifiedApkInstallIntent(
                     staged, apk, "${appContext.packageName}.fileprovider", returnResult = true
                 )
@@ -1271,18 +1572,23 @@ class DevKitMainViewModel(
     }
 
     fun installArtifactApk(artifact: Artifact) {
-        viewModelScope.launch {
-            runCatching {
-                val stagedDir = File(appContext.cacheDir, "staged_apks").apply { mkdirs() }
-                val stagedFile = File(stagedDir, artifact.fileName)
-                backend.stageArtifactToLocalFile(artifact.id, stagedFile)
-                val installIntent = container.exportAndInstaller.buildVerifiedApkInstallIntent(
-                    stagedApkFile = stagedFile,
-                    artifact = artifact,
-                    fileProviderAuthority = "${appContext.packageName}.fileprovider"
-                )
-                _platformIntents.tryEmit(installIntent)
-            }.onFailure { postMessage("APK install handoff failed: ${it.message}") }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val staged = stageApk(artifact)
+                try {
+                    val intent = container.exportAndInstaller.buildVerifiedApkInstallIntent(
+                        staged, artifact, "${appContext.packageName}.fileprovider"
+                    )
+                    if (!_platformIntents.tryEmit(intent)) staged.delete()
+                } catch (e: Exception) {
+                    staged.delete()
+                    throw e
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postMessage("APK install handoff failed: ${e.message}")
+            }
         }
     }
 
@@ -1522,8 +1828,44 @@ class DevKitMainViewModel(
         viewModelScope.launch { container.preferencesRepository.setLocalAnalyticsOptIn(enabled) }
     }
 
+    fun toggleMcpServer(enabled: Boolean) {
+        if (enabled) {
+            val info = localMcpServer.start()
+            _uiState.update { it.copy(mcpServerEnabled = info.active, mcpEndpointUrl = info.url) }
+            postMessage("Local MCP/ACP Workspace Broker started on ${info.url}")
+        } else {
+            localMcpServer.stop()
+            _uiState.update { it.copy(mcpServerEnabled = false, mcpEndpointUrl = "") }
+            postMessage("Local MCP/ACP Workspace Broker stopped.")
+        }
+    }
+
+    fun refreshOpenTabSymbols() {
+        val tabs = _uiState.value.openEditorTabs
+        if (tabs.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Default) {
+            val map = tabs.associate { it.relativePath to it.content }
+            val symbols = projectSymbolIndex.indexInMemory(map).map { sym ->
+                "${sym.kind.badge} ${sym.name}" to BuildLogLocation(sym.relativePath, sym.line, 1)
+            }
+            _uiState.update { it.copy(projectSymbols = symbols) }
+        }
+    }
+
+    fun openDeveloperOptions() {
+        runCatching {
+            val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            _platformIntents.tryEmit(intent)
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
+        localMcpServer.stop()
+        thermalListener?.let { telemetryReader.unregisterThermalListener(it) }
+        container.wirelessAdbManager.stopDiscovery()
         activeConnections.values.forEach { runCatching { it.close() } }
     }
 

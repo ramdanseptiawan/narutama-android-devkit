@@ -1,7 +1,7 @@
 package id.narutama.devkit.core.runtimetermux.standalone
 
+import id.narutama.devkit.core.common.Sha256Hasher
 import java.io.File
-import java.security.MessageDigest
 import java.util.Properties
 import java.util.concurrent.TimeUnit
 
@@ -27,21 +27,7 @@ data class StandaloneRuntimeConfig(
 }
 
 internal object StandaloneUtils {
-    fun sha256Hex(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-
-    fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(65536)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                digest.update(buf, 0, n)
-            }
-        }
-        return digest.digest().joinToString("") { "%02x".format(it) }
-    }
+    fun sha256Hex(bytes: ByteArray): String = Sha256Hasher.sha256Hex(bytes)
 
     fun revHex(bytes: ByteArray): String = sha256Hex(bytes).take(16)
 
@@ -84,7 +70,7 @@ internal object StandaloneUtils {
                 return false to "timeout"
             }
             val firstLine = out.trim().lineSequence().firstOrNull()?.take(96).orEmpty()
-            (proc.exitValue() == 0) to (firstLine.ifBlank { "ok" })
+            (proc.exitValue() == 0) to firstLine.ifBlank { "ok" }
         }.getOrElse { false to (it.message?.take(80) ?: "error") }
     }
 

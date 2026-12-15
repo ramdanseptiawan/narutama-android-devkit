@@ -53,14 +53,14 @@ fun HomeDashboardScreen(
     projects: List<Project>,
     recentArtifacts: List<Artifact>,
     doctorReport: DoctorReport?,
+    modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onOpenWorkspace: (Project) -> Unit,
     onCreateProjectClick: () -> Unit,
     onCloneProjectClick: () -> Unit,
     onOpenAgentsClick: () -> Unit,
     onOpenEnvironmentClick: () -> Unit,
-    onQuickBuildProject: (Project) -> Unit,
-    modifier: Modifier = Modifier
+    onQuickBuildProject: (Project) -> Unit
 ) {
     val forge = LocalForgeColors.current
 

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_no_active_title">Belum Ada Workspace Aktif</string>
+    <string name="workspace_no_active_body">Buka proyek Android atau buat template baru dari halaman Proyek untuk mulai menulis kode.</string>
+    <string name="workspace_go_to_projects">Buka Proyek</string>
+    <string name="workspace_command_palette">Palet Perintah</string>
+    <string name="workspace_command_placeholder">Cari berkas, simbol, task Gradle, aksi Git, agen, atau tema…</string>
+    <string name="workspace_run_debug">Jalankan Debug</string>
+    <string name="workspace_run_short">Jalankan</string>
+    <string name="workspace_trust_repo">Percayai Repo</string>
+    <string name="workspace_project_files">BERKAS PROYEK</string>
+    <string name="workspace_open_prompt">Buka berkas dari pohon proyek atau tekan Ctrl+K.</string>
+    <string name="agents_title">Agen AI CLI &amp; Adapter</string>
+    <string name="agents_subtitle">Proses CLI asli berjalan di PTY workspace Anda. Autentikasi 100% milik penyedia (BYOA/BYOK).</string>
+    <string name="agents_mcp_title">Broker Lokal MCP / ACP Workspace</string>
+    <string name="env_title">Lingkungan &amp; Dokter Toolchain</string>
+    <string name="env_companion_packs_title">Paket Tooling Pendamping Terverifikasi (W^X)</string>
+    <string name="settings_language_title">Bahasa Aplikasi (EN / ID)</string>
+    <string name="settings_language_desc">Ganti bahasa antarmuka Narutama antara English dan Bahasa Indonesia melalui Preferensi Bahasa Per-Aplikasi Android.</string>
+    <string name="settings_language_action">Ganti Bahasa</string>
+</resources>

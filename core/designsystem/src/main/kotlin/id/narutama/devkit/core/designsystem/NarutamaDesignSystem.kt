@@ -1,6 +1,8 @@
 package id.narutama.devkit.core.designsystem
 
 import android.app.Activity
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -47,6 +49,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -161,56 +164,96 @@ private val DaylightStudioScheme = lightColorScheme(
     onError = Color(0xFFFFFFFF)
 )
 
-val NarutamaMonoFont = FontFamily.Monospace
+val LocalHapticsEnabled = staticCompositionLocalOf { true }
+
+enum class ForgeHapticType {
+    TICK,
+    CONFIRM,
+    REJECT
+}
+
+object NarutamaHaptics {
+    fun perform(view: View, enabled: Boolean, type: ForgeHapticType) {
+        if (!enabled) return
+        val constant = when (type) {
+            ForgeHapticType.TICK -> HapticFeedbackConstants.CLOCK_TICK
+            ForgeHapticType.CONFIRM -> HapticFeedbackConstants.CONFIRM
+            ForgeHapticType.REJECT -> HapticFeedbackConstants.REJECT
+        }
+        view.performHapticFeedback(constant)
+    }
+}
+
+val NarutamaSansFont = FontFamily(
+    Font(R.font.plus_jakarta_sans_regular, FontWeight.Normal),
+    Font(R.font.plus_jakarta_sans_medium, FontWeight.Medium),
+    Font(R.font.plus_jakarta_sans_semibold, FontWeight.SemiBold),
+    Font(R.font.plus_jakarta_sans_bold, FontWeight.Bold)
+)
+
+val NarutamaMonoFont = FontFamily(
+    Font(R.font.jetbrains_mono_regular, FontWeight.Normal),
+    Font(R.font.jetbrains_mono_medium, FontWeight.Medium),
+    Font(R.font.jetbrains_mono_bold, FontWeight.Bold)
+)
 
 private val ForgeTypography = Typography(
     headlineMedium = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
         letterSpacing = (-0.4).sp
     ),
     titleLarge = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 19.sp,
         lineHeight = 25.sp,
         letterSpacing = (-0.2).sp
     ),
     titleMedium = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 15.sp,
         lineHeight = 21.sp
     ),
     titleSmall = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Medium,
         fontSize = 13.sp,
         lineHeight = 18.sp
     ),
     bodyLarge = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
         lineHeight = 22.sp
     ),
     bodyMedium = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
         lineHeight = 19.sp
     ),
     bodySmall = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp
     ),
     labelLarge = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.SemiBold,
         fontSize = 13.sp,
         lineHeight = 18.sp
     ),
     labelMedium = TextStyle(
+        fontFamily = NarutamaSansFont,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 15.sp,
-        letterSpacing = 0.3.sp
+        letterSpacing = 0.2.sp
     ),
     labelSmall = TextStyle(
         fontFamily = NarutamaMonoFont,
@@ -223,6 +266,7 @@ private val ForgeTypography = Typography(
 @Composable
 fun NarutamaDevKitTheme(
     themeMode: DevKitThemeMode = DevKitThemeMode.OBSIDIAN_DARK,
+    hapticsEnabled: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val isLight = themeMode == DevKitThemeMode.STUDIO_LIGHT
@@ -272,7 +316,10 @@ fun NarutamaDevKitTheme(
         }
     }
 
-    CompositionLocalProvider(LocalForgeColors provides forgeColors) {
+    CompositionLocalProvider(
+        LocalForgeColors provides forgeColors,
+        LocalHapticsEnabled provides hapticsEnabled
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = ForgeTypography,
@@ -402,7 +449,7 @@ fun TelemetryStatusBar(
     val statusColor = if (isWarning) forge.amberWarning else forge.emeraldVerified
     val bgColor = if (isWarning) forge.amberBg else forge.panelBg
     val borderColor = if (isWarning) forge.amberWarning.copy(alpha = 0.45f) else forge.hairlineBorder
-    val availGb = String.format("%.1f", telemetry.availableRamMiB / 1024.0)
+    val availGb = String.format(java.util.Locale.getDefault(), "%.1f", telemetry.availableRamMiB / 1024.0)
     val totalGb = (telemetry.totalRamMiB / 1024).coerceAtLeast(1)
     val freeGb = telemetry.freeStorageMiB / 1024
 
@@ -457,16 +504,19 @@ fun TelemetryStatusBar(
  */
 @Composable
 fun AdjustableHorizontalSplitPane(
+    modifier: Modifier = Modifier,
     initialLeftWeight: Float = 0.56f,
     minWeight: Float = 0.28f,
     maxWeight: Float = 0.75f,
     leftPane: @Composable () -> Unit,
-    rightPane: @Composable () -> Unit,
-    modifier: Modifier = Modifier
+    rightPane: @Composable () -> Unit
 ) {
     val forge = LocalForgeColors.current
+    val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     var leftFraction by remember { mutableFloatStateOf(initialLeftWeight) }
     var containerWidthPx by remember { mutableFloatStateOf(1100f) }
+    var lastDetentCenter by remember { mutableFloatStateOf(-1f) }
 
     Row(
         modifier = modifier
@@ -492,7 +542,18 @@ fun AdjustableHorizontalSplitPane(
                     detectHorizontalDragGestures { change, dragAmount ->
                         change.consume()
                         val deltaFraction = dragAmount / containerWidthPx.coerceAtLeast(320f)
-                        leftFraction = (leftFraction + deltaFraction).coerceIn(minWeight, maxWeight)
+                        val raw = (leftFraction + deltaFraction).coerceIn(minWeight, maxWeight)
+                        val snapped = if (kotlin.math.abs(raw - 0.50f) < 0.012f) {
+                            if (lastDetentCenter != 0.50f) {
+                                NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                                lastDetentCenter = 0.50f
+                            }
+                            0.50f
+                        } else {
+                            if (kotlin.math.abs(raw - 0.50f) > 0.025f) lastDetentCenter = -1f
+                            raw
+                        }
+                        leftFraction = snapped
                     }
                 },
             contentAlignment = Alignment.Center

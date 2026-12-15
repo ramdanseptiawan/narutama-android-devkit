@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left monolith pillar of the Narutama "N" -->
+    <path
+        android:fillColor="#E8EEF8"
+        android:pathData="M31,32 L40,32 L40,76 L31,76 Z" />
+    <!-- Precision cyan forge diagonal beam -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M36,32 L45,32 L72,76 L63,76 Z" />
+    <!-- Right monolith pillar -->
+    <path
+        android:fillColor="#E8EEF8"
+        android:pathData="M68,32 L77,32 L77,64 L68,64 Z" />
+    <!-- Emerald verified anvil spark anchor -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M68,67 L77,67 L77,76 L68,76 Z" />
+</vector>

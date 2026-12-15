@@ -1,6 +1,7 @@
 package id.narutama.devkit.core.runtimetermux.standalone
 
 import android.os.Build
+import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.database.NarutamaDatabase
 import id.narutama.devkit.core.model.AgentAdapterInfo
@@ -18,11 +19,14 @@ import id.narutama.devkit.core.model.FileRevision
 import id.narutama.devkit.core.model.FileSnapshot
 import id.narutama.devkit.core.model.GitBranchesInfo
 import id.narutama.devkit.core.model.GitChangeType
+import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
 import id.narutama.devkit.core.model.GitDiffHunk
 import id.narutama.devkit.core.model.GitFileChange
+import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
+import id.narutama.devkit.core.security.GitCredentialVault
 import id.narutama.devkit.core.model.InstalledComponent
 import id.narutama.devkit.core.model.InstallerState
 import id.narutama.devkit.core.model.JobEvent
@@ -63,6 +67,7 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class StandaloneRuntimeBackend(
     private val database: NarutamaDatabase,
+    private val gitCredentialVault: GitCredentialVault? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : RuntimeBackend {
 
@@ -89,6 +94,22 @@ class StandaloneRuntimeBackend(
     }
 
     fun isInitialized(): Boolean = runtimeConfig != null
+
+    fun stopIdleGradleDaemons() {
+        val cfg = runtimeConfig ?: return
+        val javaBin = File(cfg.javaHomeDir, "bin/java")
+        if (!javaBin.isFile || !cfg.gradleLauncherJar.isFile) return
+        runCatching {
+            val argv = listOf(
+                javaBin.absolutePath,
+                "-Xmx128m",
+                "-cp", cfg.gradleLauncherJar.absolutePath,
+                "org.gradle.launcher.GradleMain",
+                "--stop"
+            )
+            StandaloneUtils.runCommand(argv, cfg.homeDir, cfg.env, timeoutSec = 10)
+        }
+    }
 
     private fun requireConfig(): StandaloneRuntimeConfig =
         runtimeConfig ?: error("Standalone runtime is still initializing.")
@@ -209,7 +230,7 @@ class StandaloneRuntimeBackend(
                 category = "Toolchain",
                 version = if (id == "gradle") "9.1.0" else if (id == "android-sdk") "36" else "ARM64",
                 sourceProvenance = "Bundled Standalone APK",
-                sha256Digest = if (ok && file.isFile) StandaloneUtils.sha256File(file) else "",
+                sha256Digest = if (ok && file.isFile) Sha256Hasher.sha256Hex(file) else "",
                 estimatedSizeMiB = if (ok && file.isFile) (file.length() / (1024 * 1024)).toInt() else 0,
                 state = if (ok) InstallerState.READY else InstallerState.REPAIR_REQUIRED,
                 lastDoctorAtEpochMs = System.currentTimeMillis()
@@ -298,6 +319,14 @@ class StandaloneRuntimeBackend(
                     }
                 }
             """.trimIndent() + "\n"
+            files["app/src/main/res/layout/activity_main.xml"] = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <TextView xmlns:android="http://schemas.android.com/apk/res/android"
+                    android:id="@+id/message"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:gravity="center" />
+            """.trimIndent() + "\n"
             files["app/src/main/java/$pkgPath/MainActivity.java"] = """
                 package $packageName;
 
@@ -308,10 +337,9 @@ class StandaloneRuntimeBackend(
                 public final class MainActivity extends Activity {
                     @Override public void onCreate(Bundle savedInstanceState) {
                         super.onCreate(savedInstanceState);
-                        TextView message = new TextView(this);
+                        setContentView(R.layout.activity_main);
+                        TextView message = findViewById(R.id.message);
                         message.setText(${json.encodeToString(displayName)});
-                        message.setGravity(android.view.Gravity.CENTER);
-                        setContentView(message);
                     }
                 }
             """.trimIndent() + "\n"
@@ -428,42 +456,53 @@ class StandaloneRuntimeBackend(
         httpsUrl: String,
         profileId: String,
         branch: String?,
-        accessToken: String?
+        accessToken: String?,
+        shallow: Boolean
     ): Project = withContext(ioDispatcher) {
         val cfg = requireConfig()
-        require(httpsUrl.startsWith("https://")) { "Only HTTPS repository URLs are supported." }
+        val trimmedUrl = httpsUrl.trim()
+        val isHttps = trimmedUrl.startsWith("https://")
+        val isSsh = trimmedUrl.startsWith("git@") || trimmedUrl.startsWith("ssh://")
+        require(isHttps || isSsh) { "Use an HTTPS (https://...) or SSH (git@...) repository URL." }
+        if (isHttps && !accessToken.isNullOrBlank()) {
+            gitCredentialVault?.storePatForUrl(trimmedUrl, accessToken.trim())
+        }
         val pid = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val root = File(cfg.projectsDir, pid)
-        val argv = mutableListOf(cfg.gitBinary.path, "clone", "--depth", "1")
+        val argv = mutableListOf(cfg.gitBinary.path, "clone")
+        if (shallow) argv += listOf("--depth", "1")
         if (!branch.isNullOrBlank()) argv += listOf("--branch", branch.trim())
-        val cloneUrl = if (!accessToken.isNullOrBlank()) {
-            httpsUrl.replaceFirst("https://", "https://oauth2:${accessToken.trim()}@")
-        } else httpsUrl
-        argv += listOf(cloneUrl, root.absolutePath)
+        argv += listOf(trimmedUrl, root.absolutePath)
 
-        val (rc, _, stderr) = StandaloneUtils.runCommand(argv, cfg.projectsDir, cfg.env, 120)
+        val sshBin = File(cfg.toolchainRoot, "bin/ssh").takeIf { it.isFile }?.absolutePath
+        val authEnv = gitCredentialVault?.buildGitAuthEnv(
+            remoteUrl = trimmedUrl,
+            explicitToken = accessToken,
+            stateDir = cfg.stateDir,
+            bashPath = cfg.bashBinary.absolutePath,
+            sshBinaryPath = sshBin
+        ).orEmpty()
+        val cloneEnv = cfg.env + authEnv
+
+        val (rc, _, stderr) = StandaloneUtils.runCommand(argv, cfg.projectsDir, cloneEnv, 120)
         if (rc != 0) {
             root.deleteRecursively()
             val cleanErr = if (!accessToken.isNullOrBlank()) stderr.replace(accessToken, "[redacted]") else stderr
             error("Git clone failed: ${cleanErr.lines().firstOrNull { it.isNotBlank() } ?: "exit $rc"}")
         }
-        // Strip token from git remote URL
-        if (!accessToken.isNullOrBlank()) {
-            StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, "remote", "set-url", "origin", httpsUrl), root, cfg.env, 15)
-        }
         val (_, branchOut, _) = StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, "rev-parse", "--abbrev-ref", "HEAD"), root, cfg.env, 15)
         val proj = Project(
             id = pid,
             runtimeId = "embedded-native",
-            displayName = displayName.ifBlank { httpsUrl.substringAfterLast('/').removeSuffix(".git") },
+            displayName = displayName.ifBlank { trimmedUrl.substringAfterLast('/').substringAfterLast(':').removeSuffix(".git") },
             packageName = "",
             relativeRootId = "projects/$pid",
             templateId = "git-clone",
             profileId = embeddedProfileId,
             trustState = TrustState.UNTRUSTED_READ_ONLY,
             gitBranch = branchOut.trim().ifBlank { branch ?: "main" },
-            remoteUrl = httpsUrl,
+            remoteUrl = trimmedUrl,
             createdAtEpochMs = now,
             lastOpenedAtEpochMs = now
         )
@@ -471,6 +510,26 @@ class StandaloneRuntimeBackend(
         saveProjects()
         database.upsertProject(proj)
         proj
+    }
+
+    suspend fun generateEd25519SshKey(comment: String = "narutama-android-devkit"): String = withContext(ioDispatcher) {
+        val vault = gitCredentialVault ?: error("Git credential vault unavailable.")
+        val cfg = requireConfig()
+        val keygen = File(cfg.toolchainRoot, "bin/ssh-keygen")
+        require(keygen.isFile) { "Bundled ssh-keygen binary is not available." }
+        vault.sshDir.mkdirs()
+        if (!vault.sshPrivateKeyFile.isFile) {
+            val (rc, _, stderr) = StandaloneUtils.runCommand(
+                listOf(keygen.absolutePath, "-t", "ed25519", "-N", "", "-C", comment, "-f", vault.sshPrivateKeyFile.absolutePath),
+                vault.sshDir,
+                cfg.env,
+                timeoutSec = 30
+            )
+            if (rc != 0) error("ssh-keygen failed: ${stderr.trim().ifBlank { "exit $rc" }}")
+            vault.sshPrivateKeyFile.setReadable(false, false)
+            vault.sshPrivateKeyFile.setReadable(true, true)
+        }
+        vault.readSshPublicKey() ?: error("Public key was not generated.")
     }
 
     override suspend fun registerImportedFolder(projectId: String, folderName: String): Project = withContext(ioDispatcher) {
@@ -556,7 +615,9 @@ class StandaloneRuntimeBackend(
         withContext(ioDispatcher) {
             val root = resolveSafePath(projectId, "")
             val dir = resolveSafePath(projectId, relativePath)
-            if (!dir.isDirectory) return@withContext emptyList()
+            if (!dir.isDirectory) {
+                return@withContext emptyList()
+            }
             val skip = setOf(".git", ".gradle", "build")
             val entries = mutableListOf<FileEntry>()
             if (recursive) {
@@ -590,8 +651,9 @@ class StandaloneRuntimeBackend(
         }
 
     override suspend fun readFile(projectId: String, relativePath: String): FileSnapshot = withContext(ioDispatcher) {
-        val file = resolveSafePath(projectId, relativePath)
-        require(file.isFile) { "File not found: $relativePath" }
+        val file = resolveSafePath(projectId, relativePath).also {
+            require(it.isFile) { "File not found: $relativePath" }
+        }
         val size = file.length()
         if (size > maxEditorBytes) {
             return@withContext FileSnapshot(projectId, relativePath, "", size, "large", isReadOnlyLargeFile = true)
@@ -659,10 +721,21 @@ class StandaloneRuntimeBackend(
 
     // ── Git Operations ──
 
-    private fun runGit(projectId: String, vararg args: String, timeoutSec: Long = 60): Triple<Int, String, String> {
+    private fun runGit(projectId: String, vararg args: String, timeoutSec: Long = 60, withAuth: Boolean = false): Triple<Int, String, String> {
         val cfg = requireConfig()
         val root = resolveSafePath(projectId, "")
-        return StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, *args), root, cfg.env, timeoutSec)
+        val env = if (withAuth && gitCredentialVault != null) {
+            val remote = projects[projectId]?.remoteUrl
+            val sshBin = File(cfg.toolchainRoot, "bin/ssh").takeIf { it.isFile }?.absolutePath
+            cfg.env + gitCredentialVault.buildGitAuthEnv(
+                remoteUrl = remote,
+                explicitToken = null,
+                stateDir = cfg.stateDir,
+                bashPath = cfg.bashBinary.absolutePath,
+                sshBinaryPath = sshBin
+            )
+        } else cfg.env
+        return StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, *args), root, env, timeoutSec)
     }
 
     override suspend fun gitStatus(projectId: String): GitStatus = withContext(ioDispatcher) {
@@ -674,6 +747,7 @@ class StandaloneRuntimeBackend(
         val (_, hashOut, _) = runGit(projectId, "rev-parse", "--short", "HEAD")
         val (_, statusOut, _) = runGit(projectId, "status", "--porcelain=v1")
         val changes = mutableListOf<GitFileChange>()
+        var hasConflicts = false
         for (line in statusOut.lines()) {
             if (line.length < 4) continue
             val x = line[0]
@@ -681,7 +755,11 @@ class StandaloneRuntimeBackend(
             val rel = line.substring(3).trim().removeSurrounding("\"")
             val touchesBuild = rel.endsWith("build.gradle") || rel.endsWith("build.gradle.kts") ||
                 rel.endsWith("settings.gradle.kts") || rel.endsWith("gradlew") || rel.startsWith("gradle/wrapper/")
-            if (x == '?' && y == '?') {
+            val isConflict = x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')
+            if (isConflict) {
+                hasConflicts = true
+                changes += GitFileChange(rel, GitChangeType.CONFLICTED, staged = false, touchesBuildScripts = touchesBuild)
+            } else if (x == '?' && y == '?') {
                 changes += GitFileChange(rel, GitChangeType.UNTRACKED, staged = false, touchesBuildScripts = touchesBuild)
             } else {
                 if (x != ' ') {
@@ -699,7 +777,9 @@ class StandaloneRuntimeBackend(
             branch = branchOut.trim().ifBlank { "main" },
             changes = changes,
             requiresTrustRevalidation = changes.any { it.touchesBuildScripts },
-            commitHash = hashOut.trim().ifBlank { null }
+            commitHash = hashOut.trim().ifBlank { null },
+            hasConflicts = hasConflicts,
+            isShallow = File(root, ".git/shallow").isFile
         )
     }
 
@@ -767,14 +847,153 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitPull(projectId: String): GitStatus = withContext(ioDispatcher) {
-        val (rc, _, stderr) = runGit(projectId, "pull", "--ff-only", timeoutSec = 90)
+        val (rc, _, stderr) = runGit(projectId, "pull", "--ff-only", timeoutSec = 90, withAuth = true)
         if (rc != 0) error(stderr.trim().ifBlank { "Git pull failed." })
         gitStatus(projectId)
     }
 
     override suspend fun gitPush(projectId: String): GitStatus = withContext(ioDispatcher) {
-        val (rc, _, stderr) = runGit(projectId, "push", timeoutSec = 90)
+        val (rc, _, stderr) = runGit(projectId, "push", timeoutSec = 90, withAuth = true)
         if (rc != 0) error(stderr.trim().ifBlank { "Git push failed." })
+        gitStatus(projectId)
+    }
+
+    override suspend fun gitCreateCheckpoint(projectId: String, label: String): GitCheckpoint? = withContext(ioDispatcher) {
+        val cfg = requireConfig()
+        val root = resolveSafePath(projectId, "")
+        if (!File(root, ".git").exists()) return@withContext null
+        val now = System.currentTimeMillis()
+        val slug = label.lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-').ifBlank { "checkpoint" }.take(24)
+        val refName = "refs/narutama/checkpoints/$now-$slug"
+        val tmpIndex = File(cfg.stateDir, "tmp-index-$now.idx")
+        try {
+            val origIndex = File(root, ".git/index")
+            if (origIndex.isFile) origIndex.copyTo(tmpIndex, overwrite = true)
+            val envWithIdx = cfg.env + ("GIT_INDEX_FILE" to tmpIndex.absolutePath)
+            val (addRc, _, addError) = StandaloneUtils.runCommand(
+                listOf(cfg.gitBinary.path, "add", "-A"), root, envWithIdx, 20
+            )
+            check(addRc == 0) { addError.trim().ifBlank { "Could not stage the checkpoint snapshot." } }
+            val (treeRc, treeOut, _) = StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, "write-tree"), root, envWithIdx, 20)
+            if (treeRc != 0) return@withContext null
+            val treeHash = treeOut.trim()
+            val (headRc, headOut, _) = runGit(projectId, "rev-parse", "HEAD")
+            val commitArgs = buildList {
+                add(cfg.gitBinary.path); add("commit-tree"); add(treeHash)
+                if (headRc == 0 && headOut.trim().isNotBlank()) {
+                    add("-p"); add(headOut.trim())
+                }
+                add("-m"); add("Narutama Checkpoint: $label")
+            }
+            val (commitRc, commitOut, _) = StandaloneUtils.runCommand(commitArgs, root, cfg.env, 20)
+            if (commitRc != 0) return@withContext null
+            val commitHash = commitOut.trim()
+            val (refRc, _, refError) = runGit(projectId, "update-ref", refName, commitHash, "")
+            check(refRc == 0) { refError.trim().ifBlank { "Could not save the checkpoint ref." } }
+            GitCheckpoint(refName = refName, commitHash = commitHash, label = label, createdAtEpochMs = now)
+        } finally {
+            tmpIndex.delete()
+        }
+    }
+
+    override suspend fun gitListCheckpoints(projectId: String): List<GitCheckpoint> = withContext(ioDispatcher) {
+        val root = resolveSafePath(projectId, "")
+        if (!File(root, ".git").exists()) {
+            return@withContext emptyList()
+        }
+        val (rc, out, _) = runGit(
+            projectId,
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(objectname)%09%(contents:subject)",
+            "refs/narutama/checkpoints/"
+        )
+        if (rc != 0) return@withContext emptyList()
+        out.lines().mapNotNull { line ->
+            val parts = line.split('\t')
+            if (parts.size < 3) return@mapNotNull null
+            val ref = parts[0].trim()
+            val hash = parts[1].trim()
+            val subject = parts[2].trim().removePrefix("Narutama Checkpoint: ")
+            val epoch = ref.substringAfterLast('/').substringBefore('-').toLongOrNull() ?: 0L
+            GitCheckpoint(refName = ref, commitHash = hash, label = subject.ifBlank { ref.substringAfterLast('/') }, createdAtEpochMs = epoch)
+        }
+    }
+
+    override suspend fun gitCreateRecoveryBranch(projectId: String, refName: String): String = withContext(ioDispatcher) {
+        GitCheckpointRecovery.createBranch(refName) { args -> runGit(projectId, *args.toTypedArray()) }
+    }
+
+    override suspend fun gitApplyHunk(
+        projectId: String,
+        patch: String,
+        stageOnly: Boolean,
+        reverse: Boolean
+    ): GitStatus = withContext(ioDispatcher) {
+        val cfg = requireConfig()
+        val root = resolveSafePath(projectId, "")
+        val argv = buildList {
+            add(cfg.gitBinary.path)
+            add("apply")
+            add("--unidiff-zero")
+            if (stageOnly) add("--cached")
+            if (reverse) add("--reverse")
+            add("-")
+        }
+        val pb = ProcessBuilder(argv).directory(root)
+        pb.environment().putAll(cfg.env)
+        val proc = pb.start()
+        proc.outputStream.use { out ->
+            out.write(patch.toByteArray(Charsets.UTF_8))
+            out.flush()
+        }
+        val stderr = proc.errorStream.bufferedReader().readText()
+        val ok = proc.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)
+        if (!ok) {
+            proc.destroyForcibly()
+            error("git apply timed out.")
+        }
+        if (proc.exitValue() != 0) {
+            error(stderr.trim().ifBlank { "Failed to apply hunk (exit ${proc.exitValue()})." })
+        }
+        gitStatus(projectId)
+    }
+
+    override suspend fun gitListStashes(projectId: String): List<GitStashEntry> = withContext(ioDispatcher) {
+        val (rc, out, _) = runGit(projectId, "stash", "list", "--format=%gd%x1f%gs")
+        if (rc != 0) return@withContext emptyList()
+        out.lines().mapIndexedNotNull { idx, line ->
+            val parts = line.split('\u001f')
+            if (parts.size < 2) null else GitStashEntry(idx, parts[0].trim(), parts[1].trim())
+        }
+    }
+
+    override suspend fun gitStashSave(projectId: String, message: String): GitStatus = withContext(ioDispatcher) {
+        val args = if (message.isNotBlank()) arrayOf("stash", "push", "-u", "-m", message.trim())
+        else arrayOf("stash", "push", "-u")
+        val (rc, _, stderr) = runGit(projectId, *args)
+        if (rc != 0) error(stderr.trim().ifBlank { "Git stash failed." })
+        gitStatus(projectId)
+    }
+
+    override suspend fun gitStashPop(projectId: String): GitStatus = withContext(ioDispatcher) {
+        val (rc, _, stderr) = runGit(projectId, "stash", "pop")
+        if (rc != 0) error(stderr.trim().ifBlank { "Git stash pop failed." })
+        gitStatus(projectId)
+    }
+
+    override suspend fun gitUnshallow(projectId: String): GitStatus = withContext(ioDispatcher) {
+        val (rc, _, stderr) = runGit(projectId, "fetch", "--unshallow", timeoutSec = 120, withAuth = true)
+        if (rc != 0) error(stderr.trim().ifBlank { "Git unshallow failed." })
+        gitStatus(projectId)
+    }
+
+    override suspend fun gitResolveConflict(projectId: String, relativePath: String, keepOurs: Boolean): GitStatus = withContext(ioDispatcher) {
+        val rel = SafePathValidator.normalizeRelativePath(relativePath)
+        val side = if (keepOurs) "--ours" else "--theirs"
+        val (rc, _, stderr) = runGit(projectId, "checkout", side, "--", rel)
+        if (rc != 0) error(stderr.trim().ifBlank { "Conflict resolution failed." })
+        runGit(projectId, "add", "--", rel)
         gitStatus(projectId)
     }
 
@@ -865,6 +1084,10 @@ class StandaloneRuntimeBackend(
         val now = System.currentTimeMillis()
         val title = "${request.agentId.cliBinary} · ${projects[request.projectId]?.displayName ?: "workspace"}"
 
+        if (request.agentId != AgentId.SHELL) {
+            runCatching { gitCreateCheckpoint(request.projectId, "pre-${request.agentId.cliBinary}") }
+        }
+
         if (request.agentId == AgentId.OPENAI_COMPATIBLE) {
             val openAiCfg = request.openAiConfig ?: error("Configure the OpenAI-compatible agent first.")
             val session = OpenAiTerminalSession(
@@ -879,7 +1102,8 @@ class StandaloneRuntimeBackend(
                         connectionState = ClientConnectionState.DISCONNECTED,
                         exitCode = rc
                     ) ?: return@OpenAiTerminalSession
-                }
+                },
+                runtimeConfigProvider = { runtimeConfig }
             )
             openAiSessions[tid.value] = session
             sessionMeta[tid.value] = TerminalSession(

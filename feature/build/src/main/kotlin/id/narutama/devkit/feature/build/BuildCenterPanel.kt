@@ -1,5 +1,7 @@
 package id.narutama.devkit.feature.build
 
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -68,6 +70,8 @@ import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.BuildDiagnostic
+import id.narutama.devkit.core.model.BuildPhaseProgress
+import id.narutama.devkit.core.model.BuildPhaseStage
 import id.narutama.devkit.core.model.BuildTask
 import id.narutama.devkit.core.model.JobEvent
 import id.narutama.devkit.core.model.JobId
@@ -80,6 +84,7 @@ import id.narutama.devkit.core.model.RunTarget
 import id.narutama.devkit.core.model.TerminalId
 import id.narutama.devkit.core.model.TerminalSession
 import id.narutama.devkit.core.model.TrustState
+import id.narutama.devkit.core.model.WirelessAdbSummary
 
 private data class DiagnosticPreview(val diagnostic: BuildDiagnostic, val job: JobId, val terminal: TerminalSession)
 
@@ -101,6 +106,7 @@ fun BuildCenterPanel(
     diagnosticTerminal: TerminalSession?,
     maxHeapMiB: Int,
     workers: Int,
+    modifier: Modifier = Modifier,
     offlineMode: Boolean = false,
     onToggleOfflineMode: (Boolean) -> Unit = {},
     aiFixIterationsUsed: Int,
@@ -117,9 +123,16 @@ fun BuildCenterPanel(
     logcatLines: List<String> = emptyList(),
     onRefreshLogcat: () -> Unit = {},
     onClearLogcat: () -> Unit = {},
+    wirelessAdb: WirelessAdbSummary = WirelessAdbSummary(),
+    onStartWirelessAdbDiscovery: () -> Unit = {},
+    onOpenWirelessAdbPairingNotification: () -> Unit = {},
+    onPairWirelessAdb: (code: String, port: Int?) -> Unit = { _, _ -> },
+    onConnectWirelessAdb: (port: Int?) -> Unit = {},
+    onDisconnectWirelessAdb: () -> Unit = {},
+    onRunArtifactViaAdb: (Artifact) -> Unit = {},
+    buildPhaseProgress: BuildPhaseProgress? = null,
     projectFiles: Set<String>,
-    onOpenSource: (BuildLogLocation) -> Unit,
-    modifier: Modifier = Modifier
+    onOpenSource: (BuildLogLocation) -> Unit
 ) {
     val forge = LocalForgeColors.current
     var selectedTask by remember { mutableStateOf(BuildTask.ASSEMBLE_DEBUG) }
@@ -130,9 +143,109 @@ fun BuildCenterPanel(
     var showLogcat by rememberSaveable { mutableStateOf(false) }
     var showCustomTaskDialog by remember { mutableStateOf(false) }
     var customTaskInput by remember { mutableStateOf("lintDebug") }
+    var showWirelessAdbDialog by remember { mutableStateOf(false) }
+    var pairingCodeInput by remember { mutableStateOf("") }
+    var pairingPortInput by remember { mutableStateOf("") }
+    var connectPortInput by remember { mutableStateOf("") }
     val isRunning = activeJob != null && !activeJob.status.isTerminal
     var pendingAiPreviewDiagnostic by remember(activeProject?.id, activeJob?.id, diagnosticTerminal?.id) {
         mutableStateOf<DiagnosticPreview?>(null)
+    }
+
+    if (showWirelessAdbDialog) {
+        AlertDialog(
+            onDismissRequest = { showWirelessAdbDialog = false },
+            title = { Text("Localhost Wireless ADB") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = wirelessAdb.lastMessage
+                            ?: "Pair with Android 11+ Wireless Debugging on 127.0.0.1 for 1-tap APK install & target PID Logcat.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = forge.mutedText
+                    )
+                    if (wirelessAdb.discoveredPairingPort != null || wirelessAdb.discoveredConnectPort != null) {
+                        Text(
+                            text = buildString {
+                                wirelessAdb.discoveredPairingPort?.let { append("Pairing port: $it  ") }
+                                wirelessAdb.discoveredConnectPort?.let { append("Debug port: $it") }
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                            color = forge.cyanFocus
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            onStartWirelessAdbDiscovery()
+                            onOpenWirelessAdbPairingNotification()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Open Developer Options + Reply Notification")
+                    }
+                    OutlinedTextField(
+                        value = pairingCodeInput,
+                        onValueChange = { pairingCodeInput = it.filter(Char::isDigit).take(6) },
+                        label = { Text("6-digit Pairing Code") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = pairingPortInput,
+                        onValueChange = { pairingPortInput = it.filter(Char::isDigit).take(5) },
+                        label = {
+                            Text(
+                                wirelessAdb.discoveredPairingPort?.let { "Pairing Port (auto: $it)" }
+                                    ?: "Pairing Port (e.g. 37123)"
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = connectPortInput,
+                            onValueChange = { connectPortInput = it.filter(Char::isDigit).take(5) },
+                            label = {
+                                Text(
+                                    wirelessAdb.discoveredConnectPort?.let { "Debug Port ($it)" }
+                                        ?: "Debug Port"
+                                )
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                onConnectWirelessAdb(connectPortInput.toIntOrNull())
+                                showWirelessAdbDialog = false
+                            },
+                            modifier = Modifier.align(Alignment.CenterVertically)
+                        ) { Text("Connect") }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = pairingCodeInput.length == 6,
+                    onClick = {
+                        onPairWirelessAdb(pairingCodeInput, pairingPortInput.toIntOrNull())
+                        showWirelessAdbDialog = false
+                    }
+                ) { Text("Pair") }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (wirelessAdb.isConnected) {
+                        OutlinedButton(onClick = {
+                            onDisconnectWirelessAdb()
+                            showWirelessAdbDialog = false
+                        }) { Text("Disconnect") }
+                    }
+                    OutlinedButton(onClick = { showWirelessAdbDialog = false }) { Text("Close") }
+                }
+            }
+        )
     }
 
     if (showCustomTaskDialog) {
@@ -545,6 +658,31 @@ fun BuildCenterPanel(
                     }
                 }
             }
+
+            Surface(
+                onClick = {
+                    onStartWirelessAdbDiscovery()
+                    showWirelessAdbDialog = true
+                },
+                shape = RoundedCornerShape(999.dp),
+                color = if (wirelessAdb.isConnected) forge.emeraldBg else forge.panelBg,
+                border = BorderStroke(
+                    1.dp,
+                    if (wirelessAdb.isConnected) forge.emeraldVerified.copy(alpha = 0.5f) else forge.hairlineBorder
+                )
+            ) {
+                Text(
+                    text = if (wirelessAdb.isConnected) "ADB · ${wirelessAdb.connectedEndpoint?.substringAfter(':') ?: "OK"}" else "Pair ADB",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (wirelessAdb.isConnected) forge.emeraldVerified else forge.cyanFocus,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Structured 6-Stage Build Phase Pipeline (MUX-04)
+        if (!showLogcat && buildPhaseProgress != null && (buildPhaseProgress.activeStage != null || buildPhaseProgress.completedStages.isNotEmpty())) {
+            BuildPhasePipelineBar(progress = buildPhaseProgress)
         }
 
         // Parsed Actionable Diagnostics (BLD-05)
@@ -579,11 +717,11 @@ fun BuildCenterPanel(
                 )
                 Spacer(Modifier.height(8.dp))
                 val job = activeJob
-                val target = diagnosticTerminal?.takeIf { it.projectId == job?.projectId }
+                val target = diagnosticTerminal?.takeIf { it.projectId == job.projectId }
                 FilledTonalButton(
                     enabled = aiFixIterationsUsed < maxAiFixIterations,
                     onClick = {
-                        if (target != null && job != null) {
+                        if (target != null) {
                             pendingAiPreviewDiagnostic = DiagnosticPreview(diag, job.id, target)
                         } else {
                             onStartAiForDiagnostic()
@@ -607,6 +745,9 @@ fun BuildCenterPanel(
             LogcatConsole(
                 lines = logcatLines,
                 packageName = activeProject?.packageName.orEmpty(),
+                adbConnected = wirelessAdb.isConnected,
+                projectFiles = projectFiles,
+                onOpenSource = onOpenSource,
                 onRefresh = onRefreshLogcat,
                 onClear = onClearLogcat,
                 modifier = Modifier.weight(1f)
@@ -646,13 +787,31 @@ fun BuildCenterPanel(
                         )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (latest.isDirectlyInstallable && latest.signatureVerified) {
+                            if (wirelessAdb.isConnected) {
+                                Button(
+                                    onClick = { onRunArtifactViaAdb(latest) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = forge.emeraldVerified,
+                                        contentColor = Color(0xFF021D14)
+                                    )
+                                ) {
+                                    Icon(NarutamaIcons.PlayRun, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("1-Tap Run (ADB)")
+                                }
+                            }
                             Button(
                                 onClick = { onInstallArtifactApk(latest) },
                                 shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = forge.emeraldVerified,
-                                    contentColor = Color(0xFF021D14)
-                                )
+                                colors = if (wirelessAdb.isConnected) {
+                                    ButtonDefaults.filledTonalButtonColors()
+                                } else {
+                                    ButtonDefaults.buttonColors(
+                                        containerColor = forge.emeraldVerified,
+                                        contentColor = Color(0xFF021D14)
+                                    )
+                                }
                             ) {
                                 Icon(NarutamaIcons.InstallApk, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(5.dp))
@@ -691,12 +850,112 @@ fun BuildCenterPanel(
 }
 
 @Composable
+private fun BuildPhasePipelineBar(
+    progress: BuildPhaseProgress,
+    modifier: Modifier = Modifier
+) {
+    val forge = LocalForgeColors.current
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = forge.panelBg,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, forge.hairlineBorder)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                BuildPhaseStage.entries.forEachIndexed { idx, stage ->
+                    val isDone = stage in progress.completedStages
+                    val isActive = progress.activeStage == stage
+                    val bg = when {
+                        isActive -> forge.cyanBg
+                        isDone -> forge.emeraldBg
+                        else -> Color.Transparent
+                    }
+                    val fg = when {
+                        isActive -> forge.cyanFocus
+                        isDone -> forge.emeraldVerified
+                        else -> forge.mutedText
+                    }
+                    val border = when {
+                        isActive -> forge.cyanFocus
+                        isDone -> forge.emeraldVerified.copy(alpha = 0.5f)
+                        else -> forge.hairlineBorder
+                    }
+                    val stageDurMs = progress.stageDurationsMs[stage]
+                    val stageLabel = if (stageDurMs != null && stageDurMs >= 100L) {
+                        "${stage.label} %.1fs".format(stageDurMs / 1000.0)
+                    } else stage.label
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = bg,
+                        border = BorderStroke(1.dp, border)
+                    ) {
+                        Text(
+                            text = stageLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                            color = fg,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                    if (idx < BuildPhaseStage.entries.lastIndex) {
+                        Text("→", style = MaterialTheme.typography.labelSmall, color = forge.mutedText)
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val elapsedSec = progress.totalElapsedMs / 1000.0
+                val deltaText = progress.previousTotalDurationMs?.let { prev ->
+                    val diffSec = (progress.totalElapsedMs - prev) / 1000.0
+                    when {
+                        diffSec <= -0.2 -> " (%.1fs faster)".format(-diffSec)
+                        diffSec >= 0.2 -> " (+%.1fs slower)".format(diffSec)
+                        else -> " (same speed)"
+                    }
+                }.orEmpty()
+                Text(
+                    text = "Elapsed %.1fs%s".format(elapsedSec, deltaText),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                    color = forge.mutedText
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (progress.cacheHitCount > 0) {
+                        StatusPill(
+                            label = "Cache ${progress.cacheHitCount}",
+                            fgColor = forge.emeraldVerified,
+                            bgColor = forge.emeraldBg
+                        )
+                    }
+                    if (progress.isOfflineRun) {
+                        StatusPill(
+                            label = "Offline",
+                            fgColor = forge.cyanFocus,
+                            bgColor = forge.cyanBg
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun LogcatConsole(
     lines: List<String>,
     packageName: String,
+    modifier: Modifier = Modifier,
+    adbConnected: Boolean = false,
+    projectFiles: Set<String> = emptySet(),
+    onOpenSource: (BuildLogLocation) -> Unit = {},
     onRefresh: () -> Unit,
-    onClear: () -> Unit,
-    modifier: Modifier = Modifier
+    onClear: () -> Unit
 ) {
     val forge = LocalForgeColors.current
     var errorsOnly by rememberSaveable { mutableStateOf(false) }
@@ -715,7 +974,10 @@ private fun LogcatConsole(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Text(
-                text = if (packageName.isNotBlank()) "Logcat · $packageName" else "Logcat",
+                text = buildString {
+                    append(if (packageName.isNotBlank()) "Logcat · $packageName" else "Logcat")
+                    if (adbConnected) append(" (ADB PID)")
+                },
                 style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.weight(1f)
             )
@@ -747,7 +1009,8 @@ private fun LogcatConsole(
             if (filtered.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(12.dp), contentAlignment = Alignment.Center) {
                     Text(
-                        "No logcat entries yet. Run your app and tap Refresh.",
+                        if (adbConnected) "No target PID logcat entries yet. Launch the app or tap Refresh."
+                        else "No logcat entries yet. Pair Wireless ADB for target-app Logcat, or tap Refresh.",
                         style = MaterialTheme.typography.bodySmall,
                         color = forge.mutedText
                     )
@@ -760,12 +1023,27 @@ private fun LogcatConsole(
                 ) {
                     items(filtered.size) { idx ->
                         val line = filtered[idx]
+                        val stackLocation = remember(line, projectFiles) {
+                            BuildLogLocations.resolveStackTrace(line, projectFiles)
+                        }
                         val color = when {
                             line.contains(" E/") || line.contains(" E ") || line.contains("FATAL") -> forge.coralError
                             line.contains(" W/") || line.contains(" W ") -> forge.amberWarning
                             else -> MaterialTheme.colorScheme.onSurface
                         }
-                        Text(line, color = color, fontFamily = NarutamaMonoFont, fontSize = 11.sp, lineHeight = 15.sp)
+                        val rowMod = if (stackLocation != null) {
+                            Modifier.fillMaxWidth().clickable { onOpenSource(stackLocation) }.padding(vertical = 2.dp)
+                        } else Modifier
+                        Column(rowMod) {
+                            Text(line, color = color, fontFamily = NarutamaMonoFont, fontSize = 11.sp, lineHeight = 15.sp)
+                            if (stackLocation != null) {
+                                Text(
+                                    text = "→ Open ${stackLocation.relativePath.substringAfterLast('/')}:${stackLocation.line}",
+                                    color = forge.cyanFocus,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
                     }
                 }
             }

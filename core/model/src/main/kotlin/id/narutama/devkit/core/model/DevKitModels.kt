@@ -139,7 +139,7 @@ enum class ProjectTemplate(
     JAVA_XML(
         id = "java-xml-agp87",
         title = "Java + Android Views (XML)",
-        subtitle = "AppCompat, ConstraintLayout, AGP 9.0.1, Gradle 9.1, SDK 36",
+        subtitle = "Android Views, AGP 9.0.1, Gradle 9.1, SDK 36",
         language = "Java"
     )
 }
@@ -482,7 +482,8 @@ enum class GitChangeType(val code: String) {
     MODIFIED("M"),
     ADDED("A"),
     DELETED("D"),
-    UNTRACKED("?")
+    UNTRACKED("?"),
+    CONFLICTED("U")
 }
 
 @Serializable
@@ -501,7 +502,56 @@ data class GitStatus(
     val behindCount: Int = 0,
     val changes: List<GitFileChange> = emptyList(),
     val requiresTrustRevalidation: Boolean = false,
-    val commitHash: String? = null
+    val commitHash: String? = null,
+    val hasConflicts: Boolean = false,
+    val isShallow: Boolean = false
+)
+
+@Serializable
+data class GitCheckpoint(
+    val refName: String,
+    val commitHash: String,
+    val label: String,
+    val createdAtEpochMs: Long
+)
+
+@Serializable
+data class GitStashEntry(
+    val index: Int,
+    val ref: String,
+    val message: String
+)
+
+@Serializable
+data class WirelessAdbSummary(
+    val statusLabel: String = "Disconnected",
+    val isConnected: Boolean = false,
+    val isPaired: Boolean = false,
+    val discoveredPairingPort: Int? = null,
+    val discoveredConnectPort: Int? = null,
+    val connectedEndpoint: String? = null,
+    val lastMessage: String? = null
+)
+
+@Serializable
+enum class BuildPhaseStage(val label: String) {
+    CONFIGURE("Configure"),
+    SYNC_KSP("Sync/KSP"),
+    KOTLIN("Kotlin"),
+    RESOURCES("Resources"),
+    DEX("DEX"),
+    PACKAGE_SIGN("Package/Sign")
+}
+
+@Serializable
+data class BuildPhaseProgress(
+    val activeStage: BuildPhaseStage? = null,
+    val completedStages: Set<BuildPhaseStage> = emptySet(),
+    val stageDurationsMs: Map<BuildPhaseStage, Long> = emptyMap(),
+    val totalElapsedMs: Long = 0L,
+    val previousTotalDurationMs: Long? = null,
+    val cacheHitCount: Int = 0,
+    val isOfflineRun: Boolean = false
 )
 
 @Serializable

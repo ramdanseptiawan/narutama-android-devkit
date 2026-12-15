@@ -303,7 +303,8 @@ class EmbeddedBridgeBackend(
         httpsUrl: String,
         profileId: String,
         branch: String?,
-        accessToken: String?
+        accessToken: String?,
+        shallow: Boolean
     ): Project = withContext(ioDispatcher) {
         val (conn, token, client) = activeConnection()
         val body = json.encodeToString(

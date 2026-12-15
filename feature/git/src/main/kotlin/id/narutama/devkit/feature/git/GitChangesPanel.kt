@@ -56,22 +56,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import id.narutama.devkit.core.common.UnifiedDiffHunkSplitter
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
 import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitChangeType
+import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
+import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 
 @Composable
 fun GitChangesPanel(
     gitStatus: GitStatus?,
     gitDiff: GitDiff?,
+    modifier: Modifier = Modifier,
     gitBranches: GitBranchesInfo? = null,
     gitCommits: List<GitCommitSummary> = emptyList(),
+    gitCheckpoints: List<GitCheckpoint> = emptyList(),
+    gitStashes: List<GitStashEntry> = emptyList(),
     onRefreshGit: () -> Unit,
     onStageAll: () -> Unit,
     onStageFile: (String) -> Unit = {},
@@ -81,8 +88,15 @@ fun GitChangesPanel(
     onCheckoutBranch: (branch: String, create: Boolean) -> Unit = { _, _ -> },
     onPullGit: () -> Unit = {},
     onPushGit: () -> Unit = {},
-    onOpenFileInEditor: (String) -> Unit,
-    modifier: Modifier = Modifier
+    onCreateCheckpoint: () -> Unit = {},
+    onRecoverCheckpoint: (String) -> Unit = {},
+    onAcceptHunk: (String) -> Unit = {},
+    onDiscardHunk: (String) -> Unit = {},
+    onStashSave: () -> Unit = {},
+    onStashPop: () -> Unit = {},
+    onUnshallow: () -> Unit = {},
+    onResolveConflict: (relativePath: String, keepOurs: Boolean) -> Unit = { _, _ -> },
+    onOpenFileInEditor: (String) -> Unit
 ) {
     val forge = LocalForgeColors.current
     var commitMessage by remember(gitStatus?.projectId) { mutableStateOf("") }
@@ -281,6 +295,92 @@ fun GitChangesPanel(
                     Spacer(Modifier.width(4.dp))
                     Text("Push")
                 }
+                OutlinedButton(
+                    enabled = changes.isNotEmpty(),
+                    shape = RoundedCornerShape(8.dp),
+                    onClick = onStashSave,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Stash", style = MaterialTheme.typography.labelMedium)
+                }
+                if (gitStashes.isNotEmpty()) {
+                    OutlinedButton(
+                        shape = RoundedCornerShape(8.dp),
+                        onClick = onStashPop,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Pop (${gitStashes.size})", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                if (gitStatus?.isShallow == true) {
+                    OutlinedButton(
+                        shape = RoundedCornerShape(8.dp),
+                        onClick = onUnshallow,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("Unshallow", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
+
+            // Pre-Agent Git Checkpoints Strip (IDE-04)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = onCreateCheckpoint,
+                    shape = RoundedCornerShape(8.dp),
+                    color = forge.cyanBg,
+                    border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.45f))
+                ) {
+                    Text(
+                        text = "+ Checkpoint",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = forge.cyanFocus,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                    )
+                }
+                val latestCheckpoint = gitCheckpoints.firstOrNull()
+                if (latestCheckpoint != null) {
+                    Surface(
+                        onClick = { onRecoverCheckpoint(latestCheckpoint.refName) },
+                        shape = RoundedCornerShape(8.dp),
+                        color = forge.amberBg,
+                        border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.5f)),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "Recover to branch · ${latestCheckpoint.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = forge.amberWarning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+
+            if (gitStatus?.hasConflicts == true) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(forge.coralBg, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(NarutamaIcons.AlertTriangle, contentDescription = null, tint = forge.coralError, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Merge conflicts detected. Resolve conflicted files below (Keep Ours / Keep Theirs) or open in editor.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = forge.coralError
+                    )
+                }
             }
 
             if (gitStatus?.requiresTrustRevalidation == true) {
@@ -403,6 +503,16 @@ fun GitChangesPanel(
                                         },
                                         label = { Text(if (change.staged) "Staged" else "Stage", style = MaterialTheme.typography.labelSmall) }
                                     )
+                                    if (change.changeType == GitChangeType.CONFLICTED) {
+                                        TextButton(
+                                            onClick = { onResolveConflict(change.relativePath, true) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) { Text("Ours", style = MaterialTheme.typography.labelSmall, color = forge.emeraldVerified) }
+                                        TextButton(
+                                            onClick = { onResolveConflict(change.relativePath, false) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) { Text("Theirs", style = MaterialTheme.typography.labelSmall, color = forge.cyanFocus) }
+                                    }
                                     IconButton(
                                         onClick = { discardTarget = change.relativePath },
                                         modifier = Modifier.size(32.dp)
@@ -436,9 +546,11 @@ fun GitChangesPanel(
                     }
                 } else {
                     items(hunks, key = { it.relativePath }) { hunk ->
+                        val parsedHunks = remember(hunk.unifiedPatch) {
+                            UnifiedDiffHunkSplitter.split(hunk.unifiedPatch)
+                        }
                         val allLines = remember(hunk.unifiedPatch) { hunk.unifiedPatch.lines() }
                         val isExpanded = hunk.relativePath in expandedHunks
-                        val visibleLines = if (isExpanded) allLines else allLines.take(80)
                         ForgeCard(
                             contentPadding = PaddingValues(12.dp),
                             onClick = { onOpenFileInEditor(hunk.relativePath) }
@@ -462,39 +574,116 @@ fun GitChangesPanel(
                                 )
                             }
                             Spacer(Modifier.height(8.dp))
-                            Surface(
-                                color = forge.diffBg,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, forge.hairlineBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    visibleLines.forEach { line ->
-                                        val (lineColor, lineBg) = when {
-                                            line.startsWith("+++") || line.startsWith("---") -> forge.mutedText to Color.Transparent
-                                            line.startsWith("@@") -> forge.violetGit to forge.violetBg.copy(alpha = 0.35f)
-                                            line.startsWith("+") -> forge.emeraldVerified to forge.emeraldBg.copy(alpha = 0.35f)
-                                            line.startsWith("-") -> forge.coralError to forge.coralBg.copy(alpha = 0.35f)
-                                            else -> forge.diffContextText to Color.Transparent
+                            if (parsedHunks.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    parsedHunks.forEach { parsed ->
+                                        Surface(
+                                            color = forge.diffBg,
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, forge.hairlineBorder),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(8.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = parsed.headerLine,
+                                                        color = forge.violetGit,
+                                                        fontFamily = NarutamaMonoFont,
+                                                        fontSize = 10.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                        Surface(
+                                                            onClick = { onAcceptHunk(parsed.standalonePatch) },
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = forge.emeraldBg,
+                                                            border = BorderStroke(1.dp, forge.emeraldVerified.copy(alpha = 0.5f))
+                                                        ) {
+                                                            Text(
+                                                                text = "Accept",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = forge.emeraldVerified,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                            )
+                                                        }
+                                                        Surface(
+                                                            onClick = { onDiscardHunk(parsed.standalonePatch) },
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = forge.coralBg,
+                                                            border = BorderStroke(1.dp, forge.coralError.copy(alpha = 0.5f))
+                                                        ) {
+                                                            Text(
+                                                                text = "Discard",
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = forge.coralError,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Spacer(Modifier.height(4.dp))
+                                                val displayLines = if (isExpanded) parsed.bodyLines else parsed.bodyLines.take(40)
+                                                displayLines.forEach { line ->
+                                                    val (lineColor, lineBg) = when {
+                                                        line.startsWith("+") -> forge.emeraldVerified to forge.emeraldBg.copy(alpha = 0.35f)
+                                                        line.startsWith("-") -> forge.coralError to forge.coralBg.copy(alpha = 0.35f)
+                                                        else -> forge.diffContextText to Color.Transparent
+                                                    }
+                                                    Text(
+                                                        text = line,
+                                                        color = lineColor,
+                                                        fontFamily = NarutamaMonoFont,
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 15.sp,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .background(lineBg)
+                                                            .padding(horizontal = 4.dp)
+                                                    )
+                                                }
+                                            }
                                         }
-                                        Text(
-                                            text = line,
-                                            color = lineColor,
-                                            fontFamily = NarutamaMonoFont,
-                                            fontSize = 11.sp,
-                                            lineHeight = 15.sp,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(lineBg)
-                                                .padding(horizontal = 4.dp)
-                                        )
                                     }
                                     if (!isExpanded && allLines.size > 80) {
-                                        Spacer(Modifier.height(6.dp))
-                                        TextButton(
-                                            onClick = { expandedHunks = expandedHunks + hunk.relativePath }
-                                        ) {
-                                            Text("Show ${allLines.size - 80} more lines…")
+                                        TextButton(onClick = { expandedHunks = expandedHunks + hunk.relativePath }) {
+                                            Text("Expand full diff…")
+                                        }
+                                    }
+                                }
+                            } else {
+                                Surface(
+                                    color = forge.diffBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, forge.hairlineBorder),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        val visibleLines = if (isExpanded) allLines else allLines.take(80)
+                                        visibleLines.forEach { line ->
+                                            val (lineColor, lineBg) = when {
+                                                line.startsWith("+++") || line.startsWith("---") -> forge.mutedText to Color.Transparent
+                                                line.startsWith("@@") -> forge.violetGit to forge.violetBg.copy(alpha = 0.35f)
+                                                line.startsWith("+") -> forge.emeraldVerified to forge.emeraldBg.copy(alpha = 0.35f)
+                                                line.startsWith("-") -> forge.coralError to forge.coralBg.copy(alpha = 0.35f)
+                                                else -> forge.diffContextText to Color.Transparent
+                                            }
+                                            Text(
+                                                text = line,
+                                                color = lineColor,
+                                                fontFamily = NarutamaMonoFont,
+                                                fontSize = 11.sp,
+                                                lineHeight = 15.sp,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(lineBg)
+                                                    .padding(horizontal = 4.dp)
+                                            )
                                         }
                                     }
                                 }

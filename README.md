@@ -1,5 +1,8 @@
 # Narutama Android DevKit — v1.0
 
+[![CodeFactor](https://www.codefactor.io/repository/github/ramdanseptiawan/narutama-android-devkit/badge)](https://www.codefactor.io/repository/github/ramdanseptiawan/narutama-android-devkit)
+[![Code Quality](https://github.com/ramdanseptiawan/narutama-android-devkit/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/ramdanseptiawan/narutama-android-devkit/actions/workflows/checks.yml?query=branch%3Amain)
+
 > **AI-Powered Android Development, on Android (ARM64 · No Root · Offline-First · Pure Kotlin In-Process Runtime)**
 
 Narutama Android DevKit is an adaptive Kotlin + Jetpack Compose mobile IDE that enables developers to create, clone, edit, build, inspect Git diffs, and run real multi-provider AI coding CLIs (`agy` Google Antigravity, `codex`, `claude`, `opencode`, in-process `api-agent`, and POSIX `bash`) directly on unrooted Android ARM64 devices—from phone portrait mode up to full multi-pane Samsung DeX and tablets.
@@ -65,25 +68,37 @@ The app opens **Projects**. Import an Android project folder, clone a Git reposi
 └── docs/                        # Threat model, compatibility matrix, V1.0 R&D gate & license notices
 ```
 
-## Building & Running Tests
+## Code Quality
 
-With JDK 17 and Android SDK 36 installed, run the Android checks and bridge regression tests:
+CodeFactor reports the grade from its latest analysis of `main`. The GitHub Actions badge shows whether Android unit tests, Android Lint, and Python regression suites passed. Pull requests run the same checks. To reproduce them locally, use JDK 17, Android SDK 36, and Python 3.12.
 
 ```sh
-./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug
+./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug --continue
 python3 -B -m unittest discover -s runtime/bridge -v
+python3 -B -m unittest discover -s runtime/standalone -v
 ```
+
+Open `<module>/build/reports/lint-results-debug.html` to inspect findings for each Android module. A passing run can still include lint warnings.
+
+## Building the App
 
 ### Standalone APK for ARM64
 
 The Standalone build packages the executable runtime and Android build tools in one APK. It starts the runtime automatically when opened. It builds Android projects on the device. Gradle can download project dependencies as needed.
 
-Prepare the verified ARM64 JDK, Gradle, SDK and native tools using `runtime/standalone/package_dev_payload.py`. Run the packager with `--help` for input paths. APK packaging requires the resulting directory and validates that it contains the current bridge source.
+Prepare the verified ARM64 JDK, Gradle, SDK and native tools using `runtime/standalone/package_dev_payload.py`. Run the packager with `--help` for input paths. APK packaging checks the toolchain archive and its native mappings.
+
+For an offline first build, build both generated examples once with networking enabled using Gradle 9.1.0 and a dedicated Gradle user home. Run `gradle -g /path/to/fixture-gradle-home -p /path/to/generated-example :app:assembleDebug` once for each example. Add the resulting artifacts to the existing ARM64 payload as a Maven repository.
 
 ```sh
-./gradlew :app:assembleDebug -PnarutamaEmbeddedPayload=/path/to/arm64-payload
+python3 runtime/standalone/seed_offline_maven.py \
+  --base /path/to/arm64-payload \
+  --gradle-user-home /path/to/fixture-gradle-home \
+  --output /path/to/arm64-payload-offline
+./gradlew :app:assembleDebug -PnarutamaEmbeddedPayload=/path/to/arm64-payload-offline
 ```
 
+The seed tool preserves existing payload artifacts, copies the cached Maven metadata and files, and updates the runtime version so Android extracts the new seed. Verify both examples in Strict Offline on a clean Android ARM64 installation before distributing the APK. Use a cache dedicated to these public examples so the payload includes only their build dependencies.
 The local development build installs as `id.narutama.devkit.standalone`. Its bundled profile uses OpenJDK 17, Gradle 9.1.0, Android Gradle Plugin 9.0.1, and Android SDK 36.
 
 To include Antigravity CLI, Codex CLI, and Claude Code, add the agent payload before assembling the APK. The bundler uses verified, pinned ARM64 downloads. The resulting APK provides `agy`, `codex`, and `claude` in the project terminal and the Agents screen.

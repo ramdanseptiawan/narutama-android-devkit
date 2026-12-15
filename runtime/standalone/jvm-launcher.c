@@ -20,6 +20,57 @@ static int report_version(JNIEnv *env) {
     return 0;
 }
 
+static int resolve_jar_main_class(JNIEnv *env, const char *jar_path, char *out_buf, size_t out_size) {
+    jclass jar_cls = (*env)->FindClass(env, "java/util/jar/JarFile");
+    if (!jar_cls) return 11;
+    jmethodID jar_ctor = (*env)->GetMethodID(env, jar_cls, "<init>", "(Ljava/lang/String;)V");
+    jmethodID get_manifest = (*env)->GetMethodID(env, jar_cls, "getManifest", "()Ljava/util/jar/Manifest;");
+    jmethodID close_jar = (*env)->GetMethodID(env, jar_cls, "close", "()V");
+    if (!jar_ctor || !get_manifest || !close_jar) return 11;
+
+    jstring jpath = (*env)->NewStringUTF(env, jar_path);
+    jobject jar_obj = (*env)->NewObject(env, jar_cls, jar_ctor, jpath);
+    (*env)->DeleteLocalRef(env, jpath);
+    if ((*env)->ExceptionCheck(env) || !jar_obj) return 12;
+
+    jobject manifest = (*env)->CallObjectMethod(env, jar_obj, get_manifest);
+    (*env)->CallVoidMethod(env, jar_obj, close_jar);
+    (*env)->DeleteLocalRef(env, jar_obj);
+    if ((*env)->ExceptionCheck(env) || !manifest) {
+        fprintf(stderr, "no main manifest attribute, in %s\n", jar_path);
+        return 13;
+    }
+
+    jclass manifest_cls = (*env)->FindClass(env, "java/util/jar/Manifest");
+    jmethodID get_attrs = (*env)->GetMethodID(env, manifest_cls, "getMainAttributes", "()Ljava/util/jar/Attributes;");
+    jobject attrs = (*env)->CallObjectMethod(env, manifest, get_attrs);
+    (*env)->DeleteLocalRef(env, manifest);
+    if (!attrs) return 13;
+
+    jclass attrs_cls = (*env)->FindClass(env, "java/util/jar/Attributes");
+    jmethodID get_value = (*env)->GetMethodID(env, attrs_cls, "getValue", "(Ljava/lang/String;)Ljava/lang/String;");
+    jstring key = (*env)->NewStringUTF(env, "Main-Class");
+    jstring main_str = (jstring)(*env)->CallObjectMethod(env, attrs, get_value, key);
+    (*env)->DeleteLocalRef(env, key);
+    (*env)->DeleteLocalRef(env, attrs);
+    if (!main_str) {
+        fprintf(stderr, "no main manifest attribute, in %s\n", jar_path);
+        return 13;
+    }
+
+    const char *utf = (*env)->GetStringUTFChars(env, main_str, NULL);
+    if (!utf || strlen(utf) >= out_size) {
+        if (utf) (*env)->ReleaseStringUTFChars(env, main_str, utf);
+        (*env)->DeleteLocalRef(env, main_str);
+        return 14;
+    }
+    strncpy(out_buf, utf, out_size - 1);
+    out_buf[out_size - 1] = '\0';
+    (*env)->ReleaseStringUTFChars(env, main_str, utf);
+    (*env)->DeleteLocalRef(env, main_str);
+    return 0;
+}
+
 static int invoke_main(JNIEnv *env, char *main_class, int count, char **arguments) {
     for (char *separator = main_class; *separator; ++separator) {
         if (*separator == '.') *separator = '/';
@@ -48,6 +99,8 @@ int main(int argc, char **argv) {
     if (!home) { fputs("Missing embedded JAVA_HOME\n", stderr); return 2; }
     char jvm_path[PATH_MAX], java_home[PATH_MAX + 32], class_path[PATH_MAX + 32];
     char user_home[PATH_MAX + 32], java_temp[PATH_MAX + 32], max_heap_opt[64], *main_class = NULL;
+    char *jar_path = NULL;
+    char jar_main_class[512];
     snprintf(jvm_path, sizeof(jvm_path), "%s/lib/server/libjvm.so", home);
     snprintf(java_home, sizeof(java_home), "-Djava.home=%s", home);
     snprintf(user_home, sizeof(user_home), "-Duser.home=%s", getenv("HOME") ? getenv("HOME") : home);
@@ -109,6 +162,13 @@ int main(int argc, char **argv) {
             if (++index >= argc) return 2;
             snprintf(class_path, sizeof(class_path), "-Djava.class.path=%s", argv[index]);
             options[count++].optionString = class_path;
+        } else if (!strcmp(arg, "-jar")) {
+            if (++index >= argc) return 2;
+            jar_path = argv[index];
+            snprintf(class_path, sizeof(class_path), "-Djava.class.path=%s", jar_path);
+            options[count++].optionString = class_path;
+            ++index;
+            break;
         } else if (*arg == '-') {
             options[count++].optionString = arg;
         } else {
@@ -123,6 +183,15 @@ int main(int argc, char **argv) {
     JNIEnv *env = NULL;
     jint status = create_vm(&vm, (void **) &env, &configuration);
     if (status != JNI_OK) { fprintf(stderr, "Starting HotSpot: %d\n", status); return 5; }
+    if (jar_path) {
+        int jar_rc = resolve_jar_main_class(env, jar_path, jar_main_class, sizeof(jar_main_class));
+        if (jar_rc != 0) {
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
+            (*vm)->DestroyJavaVM(vm);
+            return jar_rc;
+        }
+        main_class = jar_main_class;
+    }
     int result = main_class ? invoke_main(env, main_class, argc - index, argv + index) : report_version(env);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
     return (*vm)->DestroyJavaVM(vm) == JNI_OK ? result : 7;

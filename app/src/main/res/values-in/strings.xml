@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Narutama</string>
+    <string name="standalone_app_name">Narutama</string>
+    <string name="studio_full_title">Narutama Android DevKit</string>
+    <string name="nav_projects">Proyek</string>
+    <string name="nav_workspace">Studio</string>
+    <string name="nav_agents">Agen AI</string>
+    <string name="nav_environment">Dokter</string>
+    <string name="nav_settings">Pengaturan</string>
+    <string name="runtime_error_title">Runtime build Android gagal dijalankan</string>
+    <string name="runtime_retry">Coba Lagi Runtime</string>
+    <string name="dialog_unsaved_title">Tutup %1$s?</string>
+    <string name="dialog_unsaved_body">Berkas ini memiliki perubahan yang belum disimpan.</string>
+    <string name="action_save_and_close">Simpan dan tutup</string>
+    <string name="action_discard">Buang</string>
+    <string name="action_cancel">Batal</string>
+    <string name="action_save_as_copy">Simpan Salinan</string>
+    <string name="action_overwrite_disk">Timpa di Disk</string>
+</resources>

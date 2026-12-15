@@ -37,7 +37,8 @@ data class DevKitPreferences(
     val extremeResourceMode: Boolean = false,
     val gradleJdkMajor: Int? = null,
     val buildOffline: Boolean = false,
-    val useGradleDaemon: Boolean = false
+    val useGradleDaemon: Boolean = false,
+    val hapticsEnabled: Boolean = true
 ) {
     fun buildOptions(
         availableRamMiB: Long,
@@ -73,6 +74,7 @@ class DevKitPreferencesRepository(private val context: Context) {
         val GRADLE_JDK_MAJOR = intPreferencesKey("gradle_jdk_major")
         val BUILD_OFFLINE = booleanPreferencesKey("build_offline")
         val USE_GRADLE_DAEMON = booleanPreferencesKey("use_gradle_daemon")
+        val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val LOCAL_ANALYTICS_OPT_IN = booleanPreferencesKey("local_analytics_opt_in")
     }
 
@@ -92,13 +94,14 @@ class DevKitPreferencesRepository(private val context: Context) {
             terminalFontSizeSp = prefs[Keys.TERMINAL_FONT_SP] ?: 12,
             terminalScrollbackLines = prefs[Keys.TERMINAL_SCROLLBACK] ?: 10_000,
             showTerminalAccessoryBar = prefs[Keys.SHOW_ACCESSORY_BAR] ?: true,
-            gradleMaxHeapMiB = if (lowRes) 1024 else (prefs[Keys.GRADLE_HEAP_MIB] ?: 2048),
-            gradleMaxWorkers = if (lowRes) 1 else (prefs[Keys.GRADLE_WORKERS] ?: 2),
+            gradleMaxHeapMiB = if (lowRes) 1024 else prefs[Keys.GRADLE_HEAP_MIB] ?: 2048,
+            gradleMaxWorkers = if (lowRes) 1 else prefs[Keys.GRADLE_WORKERS] ?: 2,
             lowResourceMode = lowRes,
             extremeResourceMode = prefs[Keys.EXTREME_RESOURCE_MODE] ?: false,
             gradleJdkMajor = prefs[Keys.GRADLE_JDK_MAJOR],
             buildOffline = prefs[Keys.BUILD_OFFLINE] ?: false,
             useGradleDaemon = prefs[Keys.USE_GRADLE_DAEMON] ?: false,
+            hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
             localAnalyticsOptIn = prefs[Keys.LOCAL_ANALYTICS_OPT_IN] ?: false
         )
     }
@@ -156,6 +159,10 @@ class DevKitPreferencesRepository(private val context: Context) {
 
     suspend fun setUseGradleDaemon(enabled: Boolean) {
         context.devKitDataStore.edit { it[Keys.USE_GRADLE_DAEMON] = enabled }
+    }
+
+    suspend fun setHapticsEnabled(enabled: Boolean) {
+        context.devKitDataStore.edit { it[Keys.HAPTICS_ENABLED] = enabled }
     }
 
     suspend fun selectExtremeResourceMode() {

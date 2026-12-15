@@ -15,12 +15,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -28,11 +33,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.SecretRedactor
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.copyPlainText
 import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
@@ -56,15 +62,64 @@ fun TerminalCenterPanel(
     onStopActiveSession: (TerminalId) -> Unit,
     onSendBytes: (ByteArray) -> Unit,
     onResizeGrid: (Int, Int) -> Unit,
+    modifier: Modifier = Modifier,
     onCopiedTranscript: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onOpenFileReference: ((rawPath: String, line: Int, column: Int) -> Unit)? = null,
+    projectFiles: List<String> = emptyList(),
+    latestBuildError: String? = null,
+    latestLogcatSnippet: String? = null
 ) {
     val forge = LocalForgeColors.current
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current.nativeClipboard
     val activeSession = sessions.firstOrNull { it.id == activeSessionId }
     var launchMenuOpen by remember { mutableStateOf(false) }
+    var mentionMenuOpen by remember { mutableStateOf(false) }
+    var showFileMentionPicker by remember { mutableStateOf(false) }
+    var fileMentionFilter by remember { mutableStateOf("") }
     val launchableAgents = remember(openAiAgentAvailable) {
         AgentId.entries.filter { openAiAgentAvailable || it != AgentId.OPENAI_COMPATIBLE }
+    }
+
+    if (showFileMentionPicker) {
+        val filteredFiles = remember(projectFiles, fileMentionFilter) {
+            if (fileMentionFilter.isBlank()) projectFiles.take(40)
+            else projectFiles.filter { it.contains(fileMentionFilter.trim(), ignoreCase = true) }.take(40)
+        }
+        AlertDialog(
+            onDismissRequest = { showFileMentionPicker = false },
+            title = { Text("Insert @file reference") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = fileMentionFilter,
+                        onValueChange = { fileMentionFilter = it },
+                        label = { Text("Filter project files") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    LazyColumn(modifier = Modifier.heightIn(max = 260.dp)) {
+                        items(filteredFiles, key = { it }) { relPath ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = relPath,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont)
+                                    )
+                                },
+                                onClick = {
+                                    showFileMentionPicker = false
+                                    fileMentionFilter = ""
+                                    onSendBytes("@$relPath ".toByteArray(Charsets.UTF_8))
+                                }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFileMentionPicker = false }) { Text("Close") }
+            }
+        )
     }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -181,11 +236,59 @@ fun TerminalCenterPanel(
                     }
                 }
 
-                // Right Controls: Grid Pill + Copy + Stop
+                // Right Controls: @Mention + Grid Pill + Copy + Stop
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
+                    if (activeSession != null && activeSession.state == TerminalSessionState.RUNNING) {
+                        Box {
+                            Surface(
+                                onClick = { mentionMenuOpen = true },
+                                shape = RoundedCornerShape(7.dp),
+                                color = forge.violetBg,
+                                border = BorderStroke(1.dp, forge.violetGit.copy(alpha = 0.45f))
+                            ) {
+                                Text(
+                                    text = "@",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = forge.violetGit,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = mentionMenuOpen,
+                                onDismissRequest = { mentionMenuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("@file — Insert project file path") },
+                                    enabled = projectFiles.isNotEmpty(),
+                                    onClick = {
+                                        mentionMenuOpen = false
+                                        showFileMentionPicker = true
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("@build-error — Insert latest build diagnostic") },
+                                    enabled = !latestBuildError.isNullOrBlank(),
+                                    onClick = {
+                                        mentionMenuOpen = false
+                                        val redacted = SecretRedactor.redact(latestBuildError.orEmpty()).replace("\n", " ")
+                                        onSendBytes("Fix this build error: $redacted ".toByteArray(Charsets.UTF_8))
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("@logcat — Insert recent crash/error logcat") },
+                                    enabled = !latestLogcatSnippet.isNullOrBlank(),
+                                    onClick = {
+                                        mentionMenuOpen = false
+                                        val redacted = SecretRedactor.redact(latestLogcatSnippet.orEmpty()).replace("\n", " ")
+                                        onSendBytes("Investigate this logcat output: $redacted ".toByteArray(Charsets.UTF_8))
+                                    }
+                                )
+                            }
+                        }
+                    }
                     activeSession?.let { sess ->
                         StatusPill(
                             label = "${sess.cols}x${sess.rows}",
@@ -213,7 +316,7 @@ fun TerminalCenterPanel(
                     }
                     Surface(
                         onClick = {
-                            clipboard.setText(AnnotatedString(SecretRedactor.redact(plainTranscript)))
+                            clipboard.copyPlainText(SecretRedactor.redact(plainTranscript))
                             onCopiedTranscript()
                         },
                         shape = RoundedCornerShape(7.dp),
@@ -234,13 +337,14 @@ fun TerminalCenterPanel(
             }
         }
 
-        // Embedded VT100/ANSI PTY Renderer
+        // Embedded VT100/ANSI Canvas Cell-Grid PTY Renderer
         NarutamaTerminalView(
             lines = renderedLines,
             fontSizeSp = fontSizeSp,
             showAccessoryBar = showAccessoryBar,
             onSendBytes = onSendBytes,
             onResizeGrid = onResizeGrid,
+            onOpenFileReference = onOpenFileReference,
             modifier = Modifier.weight(1f)
         )
     }

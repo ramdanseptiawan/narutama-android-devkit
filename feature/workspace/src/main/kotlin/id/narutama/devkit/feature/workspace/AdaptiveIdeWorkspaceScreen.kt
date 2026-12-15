@@ -1,8 +1,11 @@
 package id.narutama.devkit.feature.workspace
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,8 +32,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -42,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -59,8 +66,13 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,19 +80,28 @@ import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.BuildLogLocation
 import id.narutama.devkit.core.designsystem.AdjustableHorizontalSplitPane
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.copyPlainText
+import id.narutama.devkit.core.designsystem.LocalHapticsEnabled
 import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.designsystem.TrustBadge
 import id.narutama.devkit.core.editor.NarutamaCodeEditor
+import id.narutama.devkit.core.editor.VisualPreviewInspectorPane
+import id.narutama.devkit.core.editor.VisualPreviewKind
+import id.narutama.devkit.core.preferences.DevKitThemeMode
 import id.narutama.devkit.core.model.AgentId
 import id.narutama.devkit.core.model.Artifact
+import id.narutama.devkit.core.model.BuildPhaseProgress
 import id.narutama.devkit.core.model.BuildTask
+import id.narutama.devkit.core.model.WirelessAdbSummary
 import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
+import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.JobEvent
 import id.narutama.devkit.core.model.JobId
@@ -95,6 +116,7 @@ import id.narutama.devkit.core.model.QueuedBuild
 import id.narutama.devkit.core.model.TerminalId
 import id.narutama.devkit.core.model.TerminalSession
 import id.narutama.devkit.core.model.TrustState
+import id.narutama.devkit.core.terminal.TerminalFileReferenceMatcher
 import id.narutama.devkit.feature.build.BuildCenterPanel
 import id.narutama.devkit.feature.git.GitChangesPanel
 import id.narutama.devkit.feature.terminal.TerminalCenterPanel
@@ -122,6 +144,17 @@ enum class WorkspaceRightDockMode(val title: String) {
     GIT("Git Diff")
 }
 
+private enum class PhoneSplitPeekState(val fraction: Float) {
+    COLLAPSED(0f),
+    PEEK(0.35f),
+    EXPANDED(0.78f)
+}
+
+private enum class PhoneSplitPeekTab(val label: String) {
+    TERMINAL("AI PTY"),
+    BUILD("Build")
+}
+
 /**
  * Adaptive Unified IDE Workspace (prd.md §7.2; architecture.md §14):
  * - Phone Portrait (<720.dp): Focused tab switcher (Files / Editor / AI PTY / Build / Git Diff)
@@ -131,6 +164,7 @@ enum class WorkspaceRightDockMode(val title: String) {
 @Composable
 fun AdaptiveIdeWorkspaceScreen(
     project: Project?,
+    modifier: Modifier = Modifier,
     telemetry: DeviceTelemetry? = null,
     runtimeMode: RuntimeMode = RuntimeMode.STANDALONE_RND,
     allFilesFlat: List<FileEntry>,
@@ -162,9 +196,27 @@ fun AdaptiveIdeWorkspaceScreen(
     gitDiff: GitDiff?,
     gitBranches: GitBranchesInfo? = null,
     gitCommits: List<GitCommitSummary> = emptyList(),
+    gitCheckpoints: List<GitCheckpoint> = emptyList(),
+    gitStashes: List<GitStashEntry> = emptyList(),
+    onCreateGitCheckpoint: () -> Unit = {},
+    onRecoverGitCheckpoint: (String) -> Unit = {},
+    onAcceptGitHunk: (String) -> Unit = {},
+    onDiscardGitHunk: (String) -> Unit = {},
+    onStashSaveGit: () -> Unit = {},
+    onStashPopGit: () -> Unit = {},
+    onUnshallowGit: () -> Unit = {},
+    onResolveGitConflict: (String, Boolean) -> Unit = { _, _ -> },
     searchResults: List<ProjectSearchMatch> = emptyList(),
     searchInProgress: Boolean = false,
     logcatLines: List<String> = emptyList(),
+    wirelessAdb: WirelessAdbSummary = WirelessAdbSummary(),
+    buildPhaseProgress: BuildPhaseProgress? = null,
+    onStartWirelessAdbDiscovery: () -> Unit = {},
+    onOpenWirelessAdbPairingNotification: () -> Unit = {},
+    onPairWirelessAdb: (String, Int?) -> Unit = { _, _ -> },
+    onConnectWirelessAdb: (Int?) -> Unit = {},
+    onDisconnectWirelessAdb: () -> Unit = {},
+    onRunArtifactViaAdb: (Artifact) -> Unit = {},
     requestedTab: WorkspacePhoneTab? = null,
     onRequestedTabConsumed: () -> Unit = {},
     onGoToProjects: () -> Unit = {},
@@ -207,18 +259,25 @@ fun AdaptiveIdeWorkspaceScreen(
     onCheckoutBranchGit: (String, Boolean) -> Unit = { _, _ -> },
     onPullGit: () -> Unit = {},
     onPushGit: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onSelectTheme: (DevKitThemeMode) -> Unit = {},
+    projectSymbols: List<Pair<String, BuildLogLocation>> = emptyList()
 ) {
     val forge = LocalForgeColors.current
+    val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val devicePosture by rememberWorkspaceDevicePosture()
     var phoneTab by remember { mutableStateOf(WorkspacePhoneTab.EDITOR) }
     var rightDockMode by remember { mutableStateOf(WorkspaceRightDockMode.TERMINAL) }
     var showFileTreeOnWide by remember { mutableStateOf(true) }
-    var showQuickOpenDialog by remember { mutableStateOf(false) }
+    var showCommandPalette by remember { mutableStateOf(false) }
+    var commandPaletteInitialCategory by remember { mutableStateOf(CommandPaletteCategory.ALL) }
     var showSearchInFilesDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
+    var splitPeekState by remember { mutableStateOf(PhoneSplitPeekState.COLLAPSED) }
+    var splitPeekTab by remember { mutableStateOf(PhoneSplitPeekTab.TERMINAL) }
     var pendingSourceJump by remember(project?.id) { mutableStateOf<BuildLogLocation?>(null) }
     val buildPanelState = rememberSaveableStateHolder()
 
@@ -259,15 +318,275 @@ fun AdaptiveIdeWorkspaceScreen(
         pendingSourceJump = null
         onOpenFile(path)
     }
-    if (showQuickOpenDialog) {
-        QuickOpenFileDialog(
-            files = files,
-            onDismiss = { showQuickOpenDialog = false },
-            onSelectFile = { path ->
-                openWorkspaceFile(path)
-                phoneTab = WorkspacePhoneTab.EDITOR
-                showQuickOpenDialog = false
+
+    val commandPaletteEntries = remember(
+        files,
+        projectSymbols,
+        buildOfflineMode,
+        openAiAgentAvailable,
+        showFileTreeOnWide,
+        splitPeekState
+    ) {
+        buildList {
+            // 1. Files
+            files.forEach { entry ->
+                add(
+                    CommandPaletteEntry(
+                        id = "file:${entry.relativePath}",
+                        title = entry.name,
+                        subtitle = entry.relativePath,
+                        category = CommandPaletteCategory.FILE,
+                        keywords = entry.relativePath
+                    ) {
+                        openWorkspaceFile(entry.relativePath)
+                        phoneTab = WorkspacePhoneTab.EDITOR
+                    }
+                )
             }
+            // 2. Symbols
+            projectSymbols.forEach { (symName, loc) ->
+                add(
+                    CommandPaletteEntry(
+                        id = "sym:${loc.relativePath}:${loc.line}:$symName",
+                        title = symName,
+                        subtitle = "${loc.relativePath}:${loc.line}",
+                        category = CommandPaletteCategory.SYMBOL,
+                        keywords = "$symName ${loc.relativePath}"
+                    ) {
+                        focusManager.clearFocus()
+                        keyboardController?.hide()
+                        pendingSourceJump = loc
+                        onOpenFile(loc.relativePath)
+                        phoneTab = WorkspacePhoneTab.EDITOR
+                    }
+                )
+            }
+            // 3. Gradle Build tasks
+            add(
+                CommandPaletteEntry(
+                    id = "build:run_debug",
+                    title = "Run Debug APK",
+                    subtitle = "Assemble & install debug build",
+                    category = CommandPaletteCategory.BUILD,
+                    shortcut = "Ctrl+Shift+B",
+                    keywords = "gradle run debug apk install"
+                ) {
+                    onRunDebug()
+                    rightDockMode = WorkspaceRightDockMode.BUILD
+                    phoneTab = WorkspacePhoneTab.BUILD
+                }
+            )
+            listOf(
+                BuildTask.ASSEMBLE_DEBUG to "Assemble Debug APK",
+                BuildTask.TEST_DEBUG_UNIT_TEST to "Run JVM Unit Tests",
+                BuildTask.SYNC_PROJECT to "Sync Gradle Project",
+                BuildTask.BUNDLE_RELEASE to "Bundle Release AAB",
+                BuildTask.CLEAN to "Clean Build Outputs"
+            ).forEach { (task, label) ->
+                add(
+                    CommandPaletteEntry(
+                        id = "build:${task.name}",
+                        title = "Gradle: $label",
+                        subtitle = task.gradleTask,
+                        category = CommandPaletteCategory.BUILD,
+                        keywords = "gradle build ${task.gradleTask}"
+                    ) {
+                        onRunBuildTask(task, buildOfflineMode)
+                        rightDockMode = WorkspaceRightDockMode.BUILD
+                        phoneTab = WorkspacePhoneTab.BUILD
+                    }
+                )
+            }
+            add(
+                CommandPaletteEntry(
+                    id = "build:toggle_offline",
+                    title = if (buildOfflineMode) "Disable Offline Build Mode" else "Enable Offline Build Mode",
+                    subtitle = "Toggle Gradle --offline flag",
+                    category = CommandPaletteCategory.BUILD,
+                    keywords = "gradle offline cache"
+                ) {
+                    onToggleBuildOfflineMode(!buildOfflineMode)
+                }
+            )
+            // 4. Git actions
+            add(
+                CommandPaletteEntry(
+                    id = "git:checkpoint",
+                    title = "Git: Create Pre-AI Checkpoint",
+                    subtitle = "Snapshot working tree to refs/narutama/checkpoints/*",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git snapshot checkpoint rollback"
+                ) {
+                    onCreateGitCheckpoint()
+                    rightDockMode = WorkspaceRightDockMode.GIT
+                }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:stage_all",
+                    title = "Git: Stage All Changes",
+                    subtitle = "git add -A",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git stage add"
+                ) {
+                    onStageAllGit()
+                    rightDockMode = WorkspaceRightDockMode.GIT
+                }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:refresh",
+                    title = "Git: Refresh Status & Diff",
+                    subtitle = "Reload working tree diff",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git status diff refresh"
+                ) {
+                    onRefreshGit()
+                }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:pull",
+                    title = "Git: Pull from Remote",
+                    subtitle = "git pull --ff-only",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git pull fetch"
+                ) { onPullGit() }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:push",
+                    title = "Git: Push to Remote",
+                    subtitle = "git push",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git push"
+                ) { onPushGit() }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:stash_save",
+                    title = "Git: Stash Save",
+                    subtitle = "Save dirty worktree to stash",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git stash save"
+                ) { onStashSaveGit() }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "git:stash_pop",
+                    title = "Git: Stash Pop",
+                    subtitle = "Restore latest stash entry",
+                    category = CommandPaletteCategory.GIT,
+                    keywords = "git stash pop"
+                ) { onStashPopGit() }
+            )
+            // 5. AI Agents
+            listOf(
+                AgentId.ANTIGRAVITY to "Launch Antigravity CLI (agy)",
+                AgentId.CLAUDE_CODE to "Launch Claude Code (claude)",
+                AgentId.CODEX to "Launch OpenAI Codex (codex)",
+                AgentId.OPENCODE to "Launch OpenCode (opencode)",
+                AgentId.OPENAI_COMPATIBLE to "Launch Built-in API Agent (api-agent)",
+                AgentId.SHELL to "Open Interactive Shell (bash)"
+            ).forEach { (agentId, label) ->
+                if (agentId != AgentId.OPENAI_COMPATIBLE || openAiAgentAvailable) {
+                    add(
+                        CommandPaletteEntry(
+                            id = "agent:${agentId.name}",
+                            title = label,
+                            subtitle = "Start PTY session in project root",
+                            category = CommandPaletteCategory.AGENT,
+                            keywords = "ai agent pty terminal ${agentId.name}"
+                        ) {
+                            onStartAgentSession(agentId)
+                            rightDockMode = WorkspaceRightDockMode.TERMINAL
+                            phoneTab = WorkspacePhoneTab.TERMINAL
+                        }
+                    )
+                }
+            }
+            // 6. Theme & View actions
+            add(
+                CommandPaletteEntry(
+                    id = "view:save",
+                    title = "Save Active File",
+                    subtitle = "Write current editor buffer to disk",
+                    category = CommandPaletteCategory.THEME,
+                    shortcut = "Ctrl+S",
+                    keywords = "save write file"
+                ) { onSaveActiveFile() }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "view:search_files",
+                    title = "Search in Project Files",
+                    subtitle = "Full-text search across workspace",
+                    category = CommandPaletteCategory.THEME,
+                    shortcut = "Ctrl+Shift+F",
+                    keywords = "search grep find"
+                ) { showSearchInFilesDialog = true }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "view:new_file",
+                    title = "Create New File",
+                    subtitle = "Add a source or resource file",
+                    category = CommandPaletteCategory.THEME,
+                    keywords = "new file create"
+                ) { showNewFileDialog = true }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "view:new_folder",
+                    title = "Create New Folder",
+                    subtitle = "Add a directory to the workspace",
+                    category = CommandPaletteCategory.THEME,
+                    keywords = "new folder directory"
+                ) { showNewFolderDialog = true }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "view:toggle_split_peek",
+                    title = if (splitPeekState == PhoneSplitPeekState.COLLAPSED) "Open Split-Peek Drawer (35%)" else "Collapse Split-Peek Drawer",
+                    subtitle = "Watch live PTY/Build while editing on phone",
+                    category = CommandPaletteCategory.THEME,
+                    keywords = "split peek drawer terminal build"
+                ) {
+                    splitPeekState = if (splitPeekState == PhoneSplitPeekState.COLLAPSED) {
+                        PhoneSplitPeekState.PEEK
+                    } else {
+                        PhoneSplitPeekState.COLLAPSED
+                    }
+                }
+            )
+            add(
+                CommandPaletteEntry(
+                    id = "view:toggle_file_tree",
+                    title = if (showFileTreeOnWide) "Hide File Tree Sidebar" else "Show File Tree Sidebar",
+                    subtitle = "Toggle wide-screen project explorer",
+                    category = CommandPaletteCategory.THEME,
+                    keywords = "sidebar explorer tree"
+                ) { showFileTreeOnWide = !showFileTreeOnWide }
+            )
+            DevKitThemeMode.entries.forEach { mode ->
+                add(
+                    CommandPaletteEntry(
+                        id = "theme:${mode.name}",
+                        title = "Theme: ${mode.label}",
+                        subtitle = "Switch Narutama Studio color theme",
+                        category = CommandPaletteCategory.THEME,
+                        keywords = "theme dark light amoled color ${mode.label}"
+                    ) { onSelectTheme(mode) }
+                )
+            }
+        }
+    }
+
+    if (showCommandPalette) {
+        NarutamaCommandPaletteDialog(
+            entries = commandPaletteEntries,
+            initialCategory = commandPaletteInitialCategory,
+            onDismiss = { showCommandPalette = false }
         )
     }
 
@@ -300,6 +619,16 @@ fun AdaptiveIdeWorkspaceScreen(
     }
 
     val projectPaths = remember(files) { files.mapTo(mutableSetOf()) { it.relativePath } }
+    val openTerminalFileReference: (String, Int, Int) -> Unit = { rawPath, line, column ->
+        val resolved = TerminalFileReferenceMatcher.resolveWorkspacePath(rawPath, projectPaths)
+        if (resolved != null) {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+            pendingSourceJump = BuildLogLocation(resolved, line, column)
+            onOpenFile(resolved)
+            phoneTab = WorkspacePhoneTab.EDITOR
+        }
+    }
     val buildPanel: @Composable (Modifier) -> Unit = { panelModifier ->
         buildPanelState.SaveableStateProvider("build") {
             BuildCenterPanel(
@@ -339,6 +668,14 @@ fun AdaptiveIdeWorkspaceScreen(
                 logcatLines = logcatLines,
                 onRefreshLogcat = onRefreshLogcat,
                 onClearLogcat = onClearLogcat,
+                wirelessAdb = wirelessAdb,
+                onStartWirelessAdbDiscovery = onStartWirelessAdbDiscovery,
+                onOpenWirelessAdbPairingNotification = onOpenWirelessAdbPairingNotification,
+                onPairWirelessAdb = onPairWirelessAdb,
+                onConnectWirelessAdb = onConnectWirelessAdb,
+                onDisconnectWirelessAdb = onDisconnectWirelessAdb,
+                onRunArtifactViaAdb = onRunArtifactViaAdb,
+                buildPhaseProgress = buildPhaseProgress,
                 projectFiles = projectPaths,
                 onOpenSource = { location ->
                     focusManager.clearFocus()
@@ -364,13 +701,18 @@ fun AdaptiveIdeWorkspaceScreen(
         )
     }
 
-    // Physical Keyboard & Samsung DeX Shortcuts: Ctrl+S, Ctrl+P, Ctrl+Shift+F, Ctrl+Shift+B, Ctrl+`
+    // Physical Keyboard & Samsung DeX Shortcuts: Ctrl+K, Ctrl+Shift+P, Ctrl+S, Ctrl+P, Ctrl+Shift+F, Ctrl+Shift+B, Ctrl+`
     // Respects terminal input when the Terminal tab is active on compact screens.
     val shortcutModifier = modifier
         .fillMaxSize()
         .onPreviewKeyEvent { ev ->
             if (ev.type == KeyEventType.KeyDown && ev.isCtrlPressed) {
                 when {
+                    ev.key == Key.K || (ev.isShiftPressed && ev.key == Key.P) -> {
+                        commandPaletteInitialCategory = CommandPaletteCategory.ALL
+                        showCommandPalette = true
+                        true
+                    }
                     ev.key == Key.Grave -> {
                         rightDockMode = WorkspaceRightDockMode.TERMINAL
                         phoneTab = WorkspacePhoneTab.TERMINAL
@@ -392,7 +734,8 @@ fun AdaptiveIdeWorkspaceScreen(
                         true
                     }
                     ev.key == Key.P -> {
-                        showQuickOpenDialog = true
+                        commandPaletteInitialCategory = CommandPaletteCategory.FILE
+                        showCommandPalette = true
                         true
                     }
                     else -> false
@@ -482,13 +825,16 @@ fun AdaptiveIdeWorkspaceScreen(
                             }
                         }
 
-                        // Center Command Omnibox (Ctrl+P)
+                        // Center Command Omnibox (Ctrl+K)
                         Surface(
-                            onClick = { showQuickOpenDialog = true },
+                            onClick = {
+                                commandPaletteInitialCategory = CommandPaletteCategory.ALL
+                                showCommandPalette = true
+                            },
                             shape = RoundedCornerShape(8.dp),
                             color = forge.codeGutterBg,
                             border = BorderStroke(1.dp, forge.hairlineBorder),
-                            modifier = Modifier.width(280.dp)
+                            modifier = Modifier.width(300.dp)
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
@@ -506,14 +852,16 @@ fun AdaptiveIdeWorkspaceScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(
-                                        text = "Quick Open...",
+                                        text = "Command Palette, files, symbols…",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = forge.mutedText
+                                        color = forge.mutedText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Text(
-                                    text = "Ctrl+P",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    text = "Ctrl+K",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
                                     color = forge.mutedText
                                 )
                             }
@@ -663,7 +1011,10 @@ fun AdaptiveIdeWorkspaceScreen(
                                 }
                             }
                             Surface(
-                                onClick = { showQuickOpenDialog = true },
+                                onClick = {
+                                    commandPaletteInitialCategory = CommandPaletteCategory.ALL
+                                    showCommandPalette = true
+                                },
                                 shape = RoundedCornerShape(8.dp),
                                 color = forge.elevatedCardBg,
                                 border = BorderStroke(1.dp, forge.hairlineBorder),
@@ -672,7 +1023,7 @@ fun AdaptiveIdeWorkspaceScreen(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         NarutamaIcons.SearchCommand,
-                                        contentDescription = "Quick Open File",
+                                        contentDescription = "Command Palette (Ctrl+K)",
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(16.dp)
                                     )
@@ -701,183 +1052,79 @@ fun AdaptiveIdeWorkspaceScreen(
             }
 
             // =========================================================================
-            // WORKSPACE MAIN BODY
+            // WORKSPACE MAIN BODY (Adaptive: DeX / Foldable Book / Tabletop / Phone Split-Peek)
             // =========================================================================
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) {
-                if (isWideScreen) {
-                    // TABLET / FOLDABLE / SAMSUNG DeX MULTI-PANE LAYOUT
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        if (showFileTreeOnWide) {
-                            WorkspaceFileTreePane(
-                                files = allFilesFlat,
-                                selectedPath = activeTab?.relativePath,
-                                gitChangesByPath = gitChangesByPath,
-                                onSelectFile = openWorkspaceFile,
-                                onNewFileClick = { showNewFileDialog = true },
-                                onNewFolderClick = { showNewFolderDialog = true },
-                                onRenameFile = onRenameFile,
-                                onDeleteFile = onDeleteFile,
-                                onRefreshTree = onRefreshGit,
-                                modifier = Modifier
-                                    .width(236.dp)
-                                    .fillMaxHeight()
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .width(1.dp)
-                                    .fillMaxHeight()
-                                    .background(forge.hairlineBorder)
-                            )
-                        }
-
-                        AdjustableHorizontalSplitPane(
-                            initialLeftWeight = 0.56f,
-                            leftPane = {
-                                EditorTabsAndSurface(
-                                    openTabs = openTabs,
-                                    activeTab = activeTab,
-                                    showBreadcrumbs = true,
-                                    fontSizeSp = editorFontSizeSp,
-                                    tabSpaces = editorTabSpaces,
-                                    wordWrap = editorWordWrap,
-                                    isProjectReadOnly = project.trustState == TrustState.REVOKED,
-                                    onSelectTab = openWorkspaceFile,
-                                    onCloseTab = onCloseTab,
-                                    onContentChange = { path, text -> onEditTabContent(path, text) },
-                                    onSaveClick = onSaveActiveFile,
-                                    onReloadFromDisk = { path -> onReloadConflictFromDisk(path) },
-                                    onReviewDisk = { path -> onReviewDiskConflict(path) },
-                                    sourceJump = sourceJump,
-                                    onSourceJumpHandled = { pendingSourceJump = null }
-                                )
-                            },
-                            rightPane = {
-                                Column(modifier = Modifier.fillMaxSize()) {
-                                    Surface(
-                                        color = forge.panelBg,
-                                        border = BorderStroke(1.dp, forge.hairlineBorder)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                WorkspaceRightDockMode.entries.forEach { mode ->
-                                                    val label = when (mode) {
-                                                        WorkspaceRightDockMode.GIT -> "Git (${gitStatus?.changes?.size ?: 0})"
-                                                        WorkspaceRightDockMode.TERMINAL -> "AI / PTY (${terminalSessions.size})"
-                                                        WorkspaceRightDockMode.BUILD -> "Build"
-                                                    }
-                                                    val selected = rightDockMode == mode
-                                                    Surface(
-                                                        onClick = { rightDockMode = mode },
-                                                        shape = RoundedCornerShape(7.dp),
-                                                        color = if (selected) forge.cyanBg else forge.elevatedCardBg,
-                                                        border = BorderStroke(
-                                                            1.dp,
-                                                            if (selected) forge.cyanFocus.copy(alpha = 0.6f) else forge.hairlineBorder
-                                                        )
-                                                    ) {
-                                                        Text(
-                                                            text = label,
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            color = if (selected) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                            Text(
-                                                text = "Ctrl+`",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = forge.mutedText
-                                            )
-                                        }
+            val wideEditorPane: @Composable (Modifier) -> Unit = { paneMod ->
+                Box(modifier = paneMod) {
+                    EditorTabsAndSurface(
+                        openTabs = openTabs,
+                        activeTab = activeTab,
+                        showBreadcrumbs = true,
+                        fontSizeSp = editorFontSizeSp,
+                        tabSpaces = editorTabSpaces,
+                        wordWrap = editorWordWrap,
+                        isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                        onSelectTab = openWorkspaceFile,
+                        onCloseTab = onCloseTab,
+                        onContentChange = { path, text -> onEditTabContent(path, text) },
+                        onSaveClick = onSaveActiveFile,
+                        onReloadFromDisk = { path -> onReloadConflictFromDisk(path) },
+                        onReviewDisk = { path -> onReviewDiskConflict(path) },
+                        sourceJump = sourceJump,
+                        onSourceJumpHandled = { pendingSourceJump = null },
+                        gitDiffPatch = gitDiff?.hunks?.firstOrNull { it.relativePath == activeTab?.relativePath }?.unifiedPatch
+                    )
+                }
+            }
+            val wideRightDockPane: @Composable (Modifier) -> Unit = { paneMod ->
+                Column(modifier = paneMod) {
+                    Surface(
+                        color = forge.panelBg,
+                        border = BorderStroke(1.dp, forge.hairlineBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                WorkspaceRightDockMode.entries.forEach { mode ->
+                                    val label = when (mode) {
+                                        WorkspaceRightDockMode.GIT -> "Git (${gitStatus?.changes?.size ?: 0})"
+                                        WorkspaceRightDockMode.TERMINAL -> "AI / PTY (${terminalSessions.size})"
+                                        WorkspaceRightDockMode.BUILD -> "Build"
                                     }
-
-                                    when (rightDockMode) {
-                                        WorkspaceRightDockMode.TERMINAL -> TerminalCenterPanel(
-                                            sessions = terminalSessions,
-                                            activeSessionId = activeTerminalId,
-                                            renderedLines = terminalLines,
-                                            plainTranscript = terminalTranscript,
-                                            fontSizeSp = terminalFontSizeSp,
-                                            showAccessoryBar = showTerminalAccessoryBar,
-                                            openAiAgentAvailable = openAiAgentAvailable,
-                                            onSelectSession = onSelectTerminalSession,
-                                            onStartAgentSession = onStartAgentSession,
-                                            onStopActiveSession = onStopTerminalSession,
-                                            onSendBytes = onSendTerminalBytes,
-                                            onResizeGrid = onResizeTerminalGrid,
-                                            onCopiedTranscript = onCopiedTerminalTranscript,
-                                            modifier = Modifier.weight(1f)
+                                    val selected = rightDockMode == mode
+                                    Surface(
+                                        onClick = { rightDockMode = mode },
+                                        shape = RoundedCornerShape(7.dp),
+                                        color = if (selected) forge.cyanBg else forge.elevatedCardBg,
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) forge.cyanFocus.copy(alpha = 0.6f) else forge.hairlineBorder
                                         )
-                                        WorkspaceRightDockMode.BUILD -> buildPanel(Modifier.weight(1f))
-                                        WorkspaceRightDockMode.GIT -> GitChangesPanel(
-                                            gitStatus = gitStatus,
-                                            gitDiff = gitDiff,
-                                            gitBranches = gitBranches,
-                                            gitCommits = gitCommits,
-                                            onRefreshGit = onRefreshGit,
-                                            onStageAll = onStageAllGit,
-                                            onStageFile = onStageFileGit,
-                                            onUnstageFile = onUnstageFileGit,
-                                            onDiscardFile = onDiscardFileGit,
-                                            onCommitChanges = onCommitGit,
-                                            onCheckoutBranch = onCheckoutBranchGit,
-                                            onPullGit = onPullGit,
-                                            onPushGit = onPushGit,
-                                            onOpenFileInEditor = openWorkspaceFile,
-                                            modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = if (selected) forge.cyanFocus else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                                         )
                                     }
                                 }
                             }
-                        )
+                            Text(
+                                text = "Ctrl+`",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.mutedText
+                            )
+                        }
                     }
-                } else {
-                    // COMPACT PHONE PORTRAIT LAYOUT (Full-height content + bottom Workbench Dock)
-                    when (phoneTab) {
-                        WorkspacePhoneTab.FILES -> WorkspaceFileTreePane(
-                            files = allFilesFlat,
-                            selectedPath = activeTab?.relativePath,
-                            gitChangesByPath = gitChangesByPath,
-                            onSelectFile = { path ->
-                                openWorkspaceFile(path)
-                                phoneTab = WorkspacePhoneTab.EDITOR
-                            },
-                            onNewFileClick = { showNewFileDialog = true },
-                            onNewFolderClick = { showNewFolderDialog = true },
-                            onRenameFile = onRenameFile,
-                            onDeleteFile = onDeleteFile,
-                            onRefreshTree = onRefreshGit,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        WorkspacePhoneTab.EDITOR -> EditorTabsAndSurface(
-                            openTabs = openTabs,
-                            activeTab = activeTab,
-                            showBreadcrumbs = false,
-                            fontSizeSp = editorFontSizeSp,
-                            tabSpaces = editorTabSpaces,
-                            wordWrap = editorWordWrap,
-                            isProjectReadOnly = project.trustState == TrustState.REVOKED,
-                            onSelectTab = openWorkspaceFile,
-                            onCloseTab = onCloseTab,
-                            onContentChange = onEditTabContent,
-                            onSaveClick = onSaveActiveFile,
-                            onReloadFromDisk = onReloadConflictFromDisk,
-                            onReviewDisk = onReviewDiskConflict,
-                            sourceJump = sourceJump,
-                            onSourceJumpHandled = { pendingSourceJump = null }
-                        )
-                        WorkspacePhoneTab.TERMINAL -> TerminalCenterPanel(
+
+                    when (rightDockMode) {
+                        WorkspaceRightDockMode.TERMINAL -> TerminalCenterPanel(
                             sessions = terminalSessions,
                             activeSessionId = activeTerminalId,
                             renderedLines = terminalLines,
@@ -891,14 +1138,28 @@ fun AdaptiveIdeWorkspaceScreen(
                             onSendBytes = onSendTerminalBytes,
                             onResizeGrid = onResizeTerminalGrid,
                             onCopiedTranscript = onCopiedTerminalTranscript,
-                            modifier = Modifier.fillMaxSize()
+                            onOpenFileReference = openTerminalFileReference,
+                            projectFiles = projectPaths.sorted(),
+                            latestBuildError = activeJob?.diagnostics?.firstOrNull()?.let { "${it.category.title}: ${it.summary} ${it.matchedExcerpt}" },
+                            latestLogcatSnippet = logcatLines.filter { it.contains(" E/") || it.contains("FATAL") || it.contains("Exception") }.takeLast(6).joinToString(" | ").ifBlank { null },
+                            modifier = Modifier.weight(1f)
                         )
-                        WorkspacePhoneTab.BUILD -> buildPanel(Modifier.fillMaxSize())
-                        WorkspacePhoneTab.GIT -> GitChangesPanel(
+                        WorkspaceRightDockMode.BUILD -> buildPanel(Modifier.weight(1f))
+                        WorkspaceRightDockMode.GIT -> GitChangesPanel(
                             gitStatus = gitStatus,
                             gitDiff = gitDiff,
                             gitBranches = gitBranches,
                             gitCommits = gitCommits,
+                            gitCheckpoints = gitCheckpoints,
+                            gitStashes = gitStashes,
+                            onCreateCheckpoint = onCreateGitCheckpoint,
+                            onRecoverCheckpoint = onRecoverGitCheckpoint,
+                            onAcceptHunk = onAcceptGitHunk,
+                            onDiscardHunk = onDiscardGitHunk,
+                            onStashSave = onStashSaveGit,
+                            onStashPop = onStashPopGit,
+                            onUnshallow = onUnshallowGit,
+                            onResolveConflict = onResolveGitConflict,
                             onRefreshGit = onRefreshGit,
                             onStageAll = onStageAllGit,
                             onStageFile = onStageFileGit,
@@ -908,12 +1169,327 @@ fun AdaptiveIdeWorkspaceScreen(
                             onCheckoutBranch = onCheckoutBranchGit,
                             onPullGit = onPullGit,
                             onPushGit = onPushGit,
-                            onOpenFileInEditor = { path ->
-                                openWorkspaceFile(path)
-                                phoneTab = WorkspacePhoneTab.EDITOR
-                            },
-                            modifier = Modifier.fillMaxSize()
+                            onOpenFileInEditor = openWorkspaceFile,
+                            modifier = Modifier.weight(1f)
                         )
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                val posture = devicePosture
+                when {
+                    posture is WorkspaceDevicePosture.BookPosture -> {
+                        // FOLDABLE BOOK POSTURE: Respect vertical hinge gap so neither pane is occluded
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            wideEditorPane(Modifier.weight(posture.hingeLeftRatio).fillMaxHeight())
+                            Spacer(
+                                modifier = Modifier
+                                    .width(posture.hingeWidthDp)
+                                    .fillMaxHeight()
+                                    .background(forge.codeGutterBg)
+                            )
+                            wideRightDockPane(Modifier.weight(1f - posture.hingeLeftRatio).fillMaxHeight())
+                        }
+                    }
+                    posture is WorkspaceDevicePosture.TabletopPosture -> {
+                        // FOLDABLE TABLETOP POSTURE: Code on top half, PTY/Build/Git on bottom half
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            wideEditorPane(Modifier.weight(posture.hingeTopRatio).fillMaxWidth())
+                            Spacer(
+                                modifier = Modifier
+                                    .height(posture.hingeHeightDp)
+                                    .fillMaxWidth()
+                                    .background(forge.codeGutterBg)
+                            )
+                            wideRightDockPane(Modifier.weight(1f - posture.hingeTopRatio).fillMaxWidth())
+                        }
+                    }
+                    isWideScreen -> {
+                        // TABLET / SAMSUNG DeX MULTI-PANE LAYOUT
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            if (showFileTreeOnWide) {
+                                WorkspaceFileTreePane(
+                                    files = allFilesFlat,
+                                    selectedPath = activeTab?.relativePath,
+                                    gitChangesByPath = gitChangesByPath,
+                                    onSelectFile = openWorkspaceFile,
+                                    onNewFileClick = { showNewFileDialog = true },
+                                    onNewFolderClick = { showNewFolderDialog = true },
+                                    onRenameFile = onRenameFile,
+                                    onDeleteFile = onDeleteFile,
+                                    onRefreshTree = onRefreshGit,
+                                    modifier = Modifier
+                                        .width(236.dp)
+                                        .fillMaxHeight()
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .width(1.dp)
+                                        .fillMaxHeight()
+                                        .background(forge.hairlineBorder)
+                                )
+                            }
+
+                            AdjustableHorizontalSplitPane(
+                                initialLeftWeight = 0.56f,
+                                leftPane = { wideEditorPane(Modifier.fillMaxSize()) },
+                                rightPane = { wideRightDockPane(Modifier.fillMaxSize()) }
+                            )
+                        }
+                    }
+                    else -> {
+                        // COMPACT PHONE PORTRAIT LAYOUT (Full-height content + Draggable Split-Peek Drawer)
+                        when (phoneTab) {
+                            WorkspacePhoneTab.FILES -> WorkspaceFileTreePane(
+                                files = allFilesFlat,
+                                selectedPath = activeTab?.relativePath,
+                                gitChangesByPath = gitChangesByPath,
+                                onSelectFile = { path ->
+                                    openWorkspaceFile(path)
+                                    phoneTab = WorkspacePhoneTab.EDITOR
+                                },
+                                onNewFileClick = { showNewFileDialog = true },
+                                onNewFolderClick = { showNewFolderDialog = true },
+                                onRenameFile = onRenameFile,
+                                onDeleteFile = onDeleteFile,
+                                onRefreshTree = onRefreshGit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            WorkspacePhoneTab.EDITOR -> {
+                                var dragAccumulatorPx by remember { mutableFloatStateOf(0f) }
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f - splitPeekState.fraction)
+                                            .fillMaxWidth()
+                                    ) {
+                                        EditorTabsAndSurface(
+                                            openTabs = openTabs,
+                                            activeTab = activeTab,
+                                            showBreadcrumbs = false,
+                                            fontSizeSp = editorFontSizeSp,
+                                            tabSpaces = editorTabSpaces,
+                                            wordWrap = editorWordWrap,
+                                            isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                                            onSelectTab = openWorkspaceFile,
+                                            onCloseTab = onCloseTab,
+                                            onContentChange = onEditTabContent,
+                                            onSaveClick = onSaveActiveFile,
+                                            onReloadFromDisk = onReloadConflictFromDisk,
+                                            onReviewDisk = onReviewDiskConflict,
+                                            sourceJump = sourceJump,
+                                            onSourceJumpHandled = { pendingSourceJump = null },
+                                            gitDiffPatch = gitDiff?.hunks?.firstOrNull { it.relativePath == activeTab?.relativePath }?.unifiedPatch
+                                        )
+                                    }
+                                    // DRAGGABLE SPLIT-PEEK HANDLE BAR (0% / 35% Peek / 78% Expanded)
+                                    Surface(
+                                        color = forge.panelBg,
+                                        border = BorderStroke(1.dp, forge.hairlineBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .pointerInput(splitPeekState) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = { dragAccumulatorPx = 0f },
+                                                    onVerticalDrag = { _, dragAmount ->
+                                                        dragAccumulatorPx += dragAmount
+                                                    },
+                                                    onDragEnd = {
+                                                        val next = when {
+                                                            dragAccumulatorPx < -48f -> when (splitPeekState) {
+                                                                PhoneSplitPeekState.COLLAPSED -> PhoneSplitPeekState.PEEK
+                                                                PhoneSplitPeekState.PEEK -> PhoneSplitPeekState.EXPANDED
+                                                                PhoneSplitPeekState.EXPANDED -> PhoneSplitPeekState.EXPANDED
+                                                            }
+                                                            dragAccumulatorPx > 48f -> when (splitPeekState) {
+                                                                PhoneSplitPeekState.EXPANDED -> PhoneSplitPeekState.PEEK
+                                                                PhoneSplitPeekState.PEEK -> PhoneSplitPeekState.COLLAPSED
+                                                                PhoneSplitPeekState.COLLAPSED -> PhoneSplitPeekState.COLLAPSED
+                                                            }
+                                                            else -> splitPeekState
+                                                        }
+                                                        if (next != splitPeekState) {
+                                                            splitPeekState = next
+                                                            if (hapticsEnabled) view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(24.dp)
+                                                        .height(3.dp)
+                                                        .clip(RoundedCornerShape(2.dp))
+                                                        .background(forge.mutedText.copy(alpha = 0.55f))
+                                                )
+                                                PhoneSplitPeekTab.entries.forEach { peekTab ->
+                                                    val active = splitPeekState != PhoneSplitPeekState.COLLAPSED && splitPeekTab == peekTab
+                                                    Surface(
+                                                        onClick = {
+                                                            splitPeekTab = peekTab
+                                                            if (splitPeekState == PhoneSplitPeekState.COLLAPSED) {
+                                                                splitPeekState = PhoneSplitPeekState.PEEK
+                                                                if (hapticsEnabled) view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                                            }
+                                                        },
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = if (active) forge.cyanBg else forge.elevatedCardBg,
+                                                        border = BorderStroke(
+                                                            1.dp,
+                                                            if (active) forge.cyanFocus.copy(alpha = 0.5f) else forge.hairlineBorder
+                                                        )
+                                                    ) {
+                                                        val badge = when (peekTab) {
+                                                            PhoneSplitPeekTab.TERMINAL -> " (${terminalSessions.size})"
+                                                            PhoneSplitPeekTab.BUILD -> if (isBuildRunning) " •" else if (isBuildFailed) " !" else ""
+                                                        }
+                                                        Text(
+                                                            text = "${peekTab.label}$badge",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (active) forge.cyanFocus else forge.mutedText,
+                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = when (splitPeekState) {
+                                                        PhoneSplitPeekState.COLLAPSED -> "Peek"
+                                                        PhoneSplitPeekState.PEEK -> "35%"
+                                                        PhoneSplitPeekState.EXPANDED -> "78%"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                                                    color = forge.mutedText,
+                                                    modifier = Modifier.clickable {
+                                                        splitPeekState = when (splitPeekState) {
+                                                            PhoneSplitPeekState.COLLAPSED -> PhoneSplitPeekState.PEEK
+                                                            PhoneSplitPeekState.PEEK -> PhoneSplitPeekState.EXPANDED
+                                                            PhoneSplitPeekState.EXPANDED -> PhoneSplitPeekState.COLLAPSED
+                                                        }
+                                                        if (hapticsEnabled) view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                                                    }
+                                                )
+                                                if (splitPeekState != PhoneSplitPeekState.COLLAPSED) {
+                                                    Icon(
+                                                        imageVector = NarutamaIcons.Close,
+                                                        contentDescription = "Collapse Split-Peek",
+                                                        tint = forge.mutedText,
+                                                        modifier = Modifier
+                                                            .size(14.dp)
+                                                            .clickable {
+                                                                splitPeekState = PhoneSplitPeekState.COLLAPSED
+                                                            }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (splitPeekState != PhoneSplitPeekState.COLLAPSED) {
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(splitPeekState.fraction)
+                                                .fillMaxWidth()
+                                        ) {
+                                            when (splitPeekTab) {
+                                                PhoneSplitPeekTab.TERMINAL -> TerminalCenterPanel(
+                                                    sessions = terminalSessions,
+                                                    activeSessionId = activeTerminalId,
+                                                    renderedLines = terminalLines,
+                                                    plainTranscript = terminalTranscript,
+                                                    fontSizeSp = terminalFontSizeSp,
+                                                    showAccessoryBar = showTerminalAccessoryBar,
+                                                    openAiAgentAvailable = openAiAgentAvailable,
+                                                    onSelectSession = onSelectTerminalSession,
+                                                    onStartAgentSession = onStartAgentSession,
+                                                    onStopActiveSession = onStopTerminalSession,
+                                                    onSendBytes = onSendTerminalBytes,
+                                                    onResizeGrid = onResizeTerminalGrid,
+                                                    onCopiedTranscript = onCopiedTerminalTranscript,
+                                                    onOpenFileReference = openTerminalFileReference,
+                                                    projectFiles = projectPaths.sorted(),
+                                                    latestBuildError = activeJob?.diagnostics?.firstOrNull()?.let { "${it.category.title}: ${it.summary} ${it.matchedExcerpt}" },
+                                                    latestLogcatSnippet = logcatLines.filter { it.contains(" E/") || it.contains("FATAL") || it.contains("Exception") }.takeLast(6).joinToString(" | ").ifBlank { null },
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                                PhoneSplitPeekTab.BUILD -> buildPanel(Modifier.fillMaxSize())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            WorkspacePhoneTab.TERMINAL -> TerminalCenterPanel(
+                                sessions = terminalSessions,
+                                activeSessionId = activeTerminalId,
+                                renderedLines = terminalLines,
+                                plainTranscript = terminalTranscript,
+                                fontSizeSp = terminalFontSizeSp,
+                                showAccessoryBar = showTerminalAccessoryBar,
+                                openAiAgentAvailable = openAiAgentAvailable,
+                                onSelectSession = onSelectTerminalSession,
+                                onStartAgentSession = onStartAgentSession,
+                                onStopActiveSession = onStopTerminalSession,
+                                onSendBytes = onSendTerminalBytes,
+                                onResizeGrid = onResizeTerminalGrid,
+                                onCopiedTranscript = onCopiedTerminalTranscript,
+                                onOpenFileReference = openTerminalFileReference,
+                                projectFiles = projectPaths.sorted(),
+                                latestBuildError = activeJob?.diagnostics?.firstOrNull()?.let { "${it.category.title}: ${it.summary} ${it.matchedExcerpt}" },
+                                latestLogcatSnippet = logcatLines.filter { it.contains(" E/") || it.contains("FATAL") || it.contains("Exception") }.takeLast(6).joinToString(" | ").ifBlank { null },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            WorkspacePhoneTab.BUILD -> buildPanel(Modifier.fillMaxSize())
+                            WorkspacePhoneTab.GIT -> GitChangesPanel(
+                                gitStatus = gitStatus,
+                                gitDiff = gitDiff,
+                                gitBranches = gitBranches,
+                                gitCommits = gitCommits,
+                                gitCheckpoints = gitCheckpoints,
+                                gitStashes = gitStashes,
+                                onCreateCheckpoint = onCreateGitCheckpoint,
+                                onRecoverCheckpoint = onRecoverGitCheckpoint,
+                                onAcceptHunk = onAcceptGitHunk,
+                                onDiscardHunk = onDiscardGitHunk,
+                                onStashSave = onStashSaveGit,
+                                onStashPop = onStashPopGit,
+                                onUnshallow = onUnshallowGit,
+                                onResolveConflict = onResolveGitConflict,
+                                onRefreshGit = onRefreshGit,
+                                onStageAll = onStageAllGit,
+                                onStageFile = onStageFileGit,
+                                onUnstageFile = onUnstageFileGit,
+                                onDiscardFile = onDiscardFileGit,
+                                onCommitChanges = onCommitGit,
+                                onCheckoutBranch = onCheckoutBranchGit,
+                                onPullGit = onPullGit,
+                                onPushGit = onPushGit,
+                                onOpenFileInEditor = { path ->
+                                    openWorkspaceFile(path)
+                                    phoneTab = WorkspacePhoneTab.EDITOR
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }
@@ -949,7 +1525,7 @@ fun AdaptiveIdeWorkspaceScreen(
                                     )
                             )
                             val telSummary = telemetry?.let { tel ->
-                                val availGb = String.format("%.1f", tel.availableRamMiB / 1024.0)
+                                val availGb = String.format(java.util.Locale.getDefault(), "%.1f", tel.availableRamMiB / 1024.0)
                                 val totalGb = (tel.totalRamMiB / 1024).coerceAtLeast(1)
                                 "${runtimeMode.label}  ·  RAM $availGb/${totalGb} GB  ·  ${tel.freeStorageMiB / 1024} GB Free  ·  ${tel.thermalStatusLabel}  ·  -Xmx${maxHeapMiB}m (${workers}w)"
                             } ?: "${runtimeMode.label}  ·  -Xmx${maxHeapMiB}m (${workers}w)"
@@ -961,13 +1537,44 @@ fun AdaptiveIdeWorkspaceScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        val activeExt = activeTab?.relativePath?.substringAfterLast('.', "")?.uppercase()?.ifBlank { "TXT" } ?: "IDLE"
-                        Text(
-                            text = "Spaces: $editorTabSpaces  ·  UTF-8  ·  $activeExt  ·  ${project.profileId}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = forge.mutedText,
-                            maxLines = 1
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "⎇ $currentBranch",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                                color = forge.violetGit,
+                                modifier = Modifier.clickable { rightDockMode = WorkspaceRightDockMode.GIT }
+                            )
+                            val adbConnected = wirelessAdb.isConnected
+                            Text(
+                                text = if (adbConnected) "ADB: Connected" else "ADB: ${wirelessAdb.statusLabel}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                                color = if (adbConnected) forge.emeraldVerified else forge.mutedText,
+                                modifier = Modifier.clickable { rightDockMode = WorkspaceRightDockMode.BUILD }
+                            )
+                            when (devicePosture) {
+                                is WorkspaceDevicePosture.BookPosture -> Text(
+                                    text = "Book Mode",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.cyanFocus
+                                )
+                                is WorkspaceDevicePosture.TabletopPosture -> Text(
+                                    text = "Tabletop",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.cyanFocus
+                                )
+                                WorkspaceDevicePosture.Normal -> Unit
+                            }
+                            val activeExt = activeTab?.relativePath?.substringAfterLast('.', "")?.uppercase()?.ifBlank { "TXT" } ?: "IDLE"
+                            Text(
+                                text = "Spaces: $editorTabSpaces  ·  UTF-8  ·  $activeExt  ·  ${project.profileId}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = forge.mutedText,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             } else {
@@ -1065,24 +1672,27 @@ fun AdaptiveIdeWorkspaceScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun WorkspaceFileTreePane(
     files: List<FileEntry>,
     selectedPath: String?,
+    modifier: Modifier = Modifier,
     gitChangesByPath: Map<String, String> = emptyMap(),
     onSelectFile: (String) -> Unit,
     onNewFileClick: () -> Unit,
     onNewFolderClick: () -> Unit,
     onRenameFile: (String, String) -> Unit,
     onDeleteFile: (String) -> Unit,
-    onRefreshTree: () -> Unit,
-    modifier: Modifier = Modifier
+    onRefreshTree: () -> Unit
 ) {
     val forge = LocalForgeColors.current
+    val clipboard = LocalClipboard.current.nativeClipboard
     var collapsedDirs by remember { mutableStateOf(setOf<String>()) }
     var deleteConfirmTarget by remember { mutableStateOf<FileEntry?>(null) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var contextMenuPath by remember { mutableStateOf<String?>(null) }
 
     deleteConfirmTarget?.let { target ->
         AlertDialog(
@@ -1178,78 +1788,131 @@ private fun WorkspaceFileTreePane(
                 val depth = entry.relativePath.count { it == '/' }
                 val isSelected = entry.relativePath == selectedPath
                 val isCollapsed = entry.isDirectory && entry.relativePath in collapsedDirs
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(
-                            if (isSelected) forge.cyanBg else androidx.compose.ui.graphics.Color.Transparent,
-                            RoundedCornerShape(6.dp)
-                        )
-                        .clickable {
-                            if (entry.isDirectory) {
-                                collapsedDirs = if (isCollapsed) collapsedDirs - entry.relativePath else collapsedDirs + entry.relativePath
-                            } else {
-                                onSelectFile(entry.relativePath)
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (isSelected) forge.cyanBg else androidx.compose.ui.graphics.Color.Transparent,
+                                RoundedCornerShape(6.dp)
+                            )
+                            .pointerInput(entry.relativePath) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        if (event.buttons.isSecondaryPressed) {
+                                            contextMenuPath = entry.relativePath
+                                        }
+                                    }
+                                }
                             }
+                            .combinedClickable(
+                                onClick = {
+                                    if (entry.isDirectory) {
+                                        collapsedDirs = if (isCollapsed) collapsedDirs - entry.relativePath else collapsedDirs + entry.relativePath
+                                    } else {
+                                        onSelectFile(entry.relativePath)
+                                    }
+                                },
+                                onLongClick = { contextMenuPath = entry.relativePath }
+                            )
+                            .padding(start = (depth * 10 + 6).dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (entry.isDirectory) {
+                            Icon(
+                                imageVector = if (isCollapsed) NarutamaIcons.ChevronRight else NarutamaIcons.ChevronDown,
+                                contentDescription = if (isCollapsed) "Expand ${entry.name}" else "Collapse ${entry.name}",
+                                tint = forge.mutedText,
+                                modifier = Modifier.size(14.dp)
+                            )
                         }
-                        .padding(start = (depth * 10 + 6).dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (entry.isDirectory) {
                         Icon(
-                            imageVector = if (isCollapsed) NarutamaIcons.ChevronRight else NarutamaIcons.ChevronDown,
-                            contentDescription = if (isCollapsed) "Expand ${entry.name}" else "Collapse ${entry.name}",
-                            tint = forge.mutedText,
-                            modifier = Modifier.size(14.dp)
+                            imageVector = if (entry.isDirectory) NarutamaIcons.Folder else NarutamaIcons.FileCode,
+                            contentDescription = null,
+                            tint = if (entry.isDirectory) forge.amberWarning else forge.cyanFocus,
+                            modifier = Modifier.size(15.dp)
                         )
-                    }
-                    Icon(
-                        imageVector = if (entry.isDirectory) NarutamaIcons.Folder else NarutamaIcons.FileCode,
-                        contentDescription = null,
-                        tint = if (entry.isDirectory) forge.amberWarning else forge.cyanFocus,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = entry.name,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
-                        color = if (isSelected) forge.cyanFocus else MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    val gitBadge = gitChangesByPath[entry.relativePath]
-                    if (gitBadge != null) {
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            text = gitBadge,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (gitBadge == "A") forge.emeraldVerified else forge.amberWarning,
-                            modifier = Modifier.padding(horizontal = 4.dp)
+                            text = entry.name,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
+                            color = if (isSelected) forge.cyanFocus else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        val gitBadge = gitChangesByPath[entry.relativePath]
+                        if (gitBadge != null) {
+                            Text(
+                                text = gitBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (gitBadge == "A") forge.emeraldVerified else forge.amberWarning,
+                                modifier = Modifier.padding(horizontal = 4.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                renameInput = entry.relativePath
+                                renameTarget = entry
+                            },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                NarutamaIcons.Edit,
+                                contentDescription = "Rename ${entry.name}",
+                                tint = forge.mutedText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { deleteConfirmTarget = entry },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                NarutamaIcons.Trash,
+                                contentDescription = "Delete ${entry.name}",
+                                tint = forge.mutedText,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                     }
-                    IconButton(
-                        onClick = {
-                            renameInput = entry.relativePath
-                            renameTarget = entry
-                        },
-                        modifier = Modifier.size(24.dp)
+
+                    DropdownMenu(
+                        expanded = contextMenuPath == entry.relativePath,
+                        onDismissRequest = { contextMenuPath = null }
                     ) {
-                        Icon(
-                            NarutamaIcons.Edit,
-                            contentDescription = "Rename ${entry.name}",
-                            tint = forge.mutedText,
-                            modifier = Modifier.size(13.dp)
+                        if (!entry.isDirectory) {
+                            DropdownMenuItem(
+                                text = { Text("Open in Editor") },
+                                onClick = {
+                                    contextMenuPath = null
+                                    onSelectFile(entry.relativePath)
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text("Copy Relative Path") },
+                            onClick = {
+                                contextMenuPath = null
+                                clipboard.copyPlainText(entry.relativePath)
+                            }
                         )
-                    }
-                    IconButton(
-                        onClick = { deleteConfirmTarget = entry },
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            NarutamaIcons.Trash,
-                            contentDescription = "Delete ${entry.name}",
-                            tint = forge.mutedText,
-                            modifier = Modifier.size(13.dp)
+                        DropdownMenuItem(
+                            text = { Text("Rename…") },
+                            onClick = {
+                                contextMenuPath = null
+                                renameInput = entry.relativePath
+                                renameTarget = entry
+                            }
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Delete", color = forge.coralError) },
+                            onClick = {
+                                contextMenuPath = null
+                                deleteConfirmTarget = entry
+                            }
                         )
                     }
                 }
@@ -1258,6 +1921,7 @@ private fun WorkspaceFileTreePane(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EditorTabsAndSurface(
     openTabs: List<OpenEditorTab>,
@@ -1274,9 +1938,12 @@ private fun EditorTabsAndSurface(
     onReloadFromDisk: (String) -> Unit,
     onReviewDisk: (String) -> Unit,
     sourceJump: BuildLogLocation?,
-    onSourceJumpHandled: () -> Unit
+    onSourceJumpHandled: () -> Unit,
+    gitDiffPatch: String? = null
 ) {
     val forge = LocalForgeColors.current
+    val clipboard = LocalClipboard.current.nativeClipboard
+    var tabContextMenuPath by remember { mutableStateOf<String?>(null) }
     Column(modifier = Modifier.fillMaxSize()) {
         if (openTabs.isNotEmpty()) {
             Surface(
@@ -1291,32 +1958,93 @@ private fun EditorTabsAndSurface(
                     items(openTabs, key = { it.relativePath }) { tab ->
                         val isActive = tab.relativePath == activeTab?.relativePath
                         val shortName = tab.relativePath.substringAfterLast('/')
-                        Surface(
-                            onClick = { onSelectTab(tab.relativePath) },
-                            shape = RoundedCornerShape(7.dp),
-                            color = if (isActive) forge.cyanBg else forge.elevatedCardBg,
-                            border = BorderStroke(1.dp, if (isActive) forge.cyanFocus else forge.hairlineBorder)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(7.dp),
+                                color = if (isActive) forge.cyanBg else forge.elevatedCardBg,
+                                border = BorderStroke(1.dp, if (isActive) forge.cyanFocus else forge.hairlineBorder),
+                                modifier = Modifier
+                                    .pointerInput(tab.relativePath) {
+                                        awaitPointerEventScope {
+                                            while (true) {
+                                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                if (event.buttons.isSecondaryPressed) {
+                                                    tabContextMenuPath = tab.relativePath
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .combinedClickable(
+                                        onClick = { onSelectTab(tab.relativePath) },
+                                        onLongClick = { tabContextMenuPath = tab.relativePath }
+                                    )
                             ) {
-                                Text(
-                                    text = if (tab.isDirty) "● $shortName" else shortName,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
-                                    color = if (tab.isDirty) forge.amberWarning
-                                    else if (isActive) forge.cyanFocus
-                                    else MaterialTheme.colorScheme.onSurface
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (tab.isDirty) "● $shortName" else shortName,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                        color = if (tab.isDirty) forge.amberWarning
+                                        else if (isActive) forge.cyanFocus
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        NarutamaIcons.Close,
+                                        contentDescription = "Close $shortName",
+                                        modifier = Modifier
+                                            .size(13.dp)
+                                            .clickable { onCloseTab(tab.relativePath) },
+                                        tint = forge.mutedText
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = tabContextMenuPath == tab.relativePath,
+                                onDismissRequest = { tabContextMenuPath = null }
+                            ) {
+                                if (isActive && tab.isDirty) {
+                                    DropdownMenuItem(
+                                        text = { Text("Save") },
+                                        onClick = {
+                                            tabContextMenuPath = null
+                                            onSaveClick()
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("Copy Relative Path") },
+                                    onClick = {
+                                        tabContextMenuPath = null
+                                        clipboard.copyPlainText(tab.relativePath)
+                                    }
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Icon(
-                                    NarutamaIcons.Close,
-                                    contentDescription = "Close $shortName",
-                                    modifier = Modifier
-                                        .size(13.dp)
-                                        .clickable { onCloseTab(tab.relativePath) },
-                                    tint = forge.mutedText
+                                DropdownMenuItem(
+                                    text = { Text("Close Tab") },
+                                    onClick = {
+                                        tabContextMenuPath = null
+                                        onCloseTab(tab.relativePath)
+                                    }
                                 )
+                                if (openTabs.size > 1) {
+                                    DropdownMenuItem(
+                                        text = { Text("Close Other Tabs") },
+                                        onClick = {
+                                            tabContextMenuPath = null
+                                            openTabs.filter { it.relativePath != tab.relativePath }
+                                                .forEach { onCloseTab(it.relativePath) }
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Close All Tabs") },
+                                        onClick = {
+                                            tabContextMenuPath = null
+                                            openTabs.forEach { onCloseTab(it.relativePath) }
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1356,27 +2084,112 @@ private fun EditorTabsAndSurface(
 
         if (activeTab == null) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Open a file from the Project Tree or press Ctrl+P.", color = forge.mutedText)
+                Text("Open a file from the Project Tree or press Ctrl+K.", color = forge.mutedText)
             }
         } else {
-            NarutamaCodeEditor(
-                relativePath = activeTab.relativePath,
-                content = activeTab.content,
-                isDirty = activeTab.isDirty,
-                isReadOnly = activeTab.isReadOnly || isProjectReadOnly,
-                conflictExternalRevision = activeTab.conflictExternalRevision,
-                fontSizeSp = fontSizeSp,
-                tabSpaces = tabSpaces,
-                wordWrap = wordWrap,
-                onContentChange = { next -> onContentChange(activeTab.relativePath, next) },
-                onSaveClick = onSaveClick,
-                onReloadFromDisk = { onReloadFromDisk(activeTab.relativePath) },
-                onReviewDisk = { onReviewDisk(activeTab.relativePath) },
-                jumpToLine = sourceJump?.line,
-                jumpToColumn = sourceJump?.column ?: 1,
-                onJumpHandled = onSourceJumpHandled,
-                modifier = Modifier.weight(1f)
-            )
+            val previewKind = remember(activeTab.relativePath, activeTab.content) {
+                VisualPreviewKind.detect(activeTab.relativePath, activeTab.content)
+            }
+            var previewMode by remember(activeTab.relativePath) { mutableStateOf("CODE") }
+            var previewJumpLine by remember(activeTab.relativePath) { mutableStateOf<Int?>(null) }
+
+            if (previewKind != VisualPreviewKind.NONE) {
+                Surface(
+                    color = forge.codeGutterBg,
+                    border = BorderStroke(1.dp, forge.hairlineBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${previewKind.label} Inspector",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = forge.cyanFocus
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("CODE" to "Code", "SPLIT" to "Split", "PREVIEW" to "Preview").forEach { (id, label) ->
+                                val selected = previewMode == id
+                                Surface(
+                                    onClick = { previewMode = id },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = if (selected) forge.cyanBg else forge.elevatedCardBg,
+                                    border = BorderStroke(1.dp, if (selected) forge.cyanFocus else forge.hairlineBorder)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (selected) forge.cyanFocus else forge.mutedText,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val effectiveJumpLine = previewJumpLine ?: sourceJump?.line
+            val codePane: @Composable (Modifier) -> Unit = { mod ->
+                NarutamaCodeEditor(
+                    relativePath = activeTab.relativePath,
+                    content = activeTab.content,
+                    isDirty = activeTab.isDirty,
+                    isReadOnly = activeTab.isReadOnly || isProjectReadOnly,
+                    conflictExternalRevision = activeTab.conflictExternalRevision,
+                    fontSizeSp = fontSizeSp,
+                    tabSpaces = tabSpaces,
+                    wordWrap = wordWrap,
+                    onContentChange = { next -> onContentChange(activeTab.relativePath, next) },
+                    onSaveClick = onSaveClick,
+                    onReloadFromDisk = { onReloadFromDisk(activeTab.relativePath) },
+                    onReviewDisk = { onReviewDisk(activeTab.relativePath) },
+                    jumpToLine = effectiveJumpLine,
+                    jumpToColumn = sourceJump?.column ?: 1,
+                    onJumpHandled = {
+                        previewJumpLine = null
+                        onSourceJumpHandled()
+                    },
+                    gitDiffPatch = gitDiffPatch,
+                    modifier = mod
+                )
+            }
+
+            when {
+                previewKind != VisualPreviewKind.NONE && previewMode == "PREVIEW" -> {
+                    VisualPreviewInspectorPane(
+                        relativePath = activeTab.relativePath,
+                        content = activeTab.content,
+                        onJumpToLine = { line ->
+                            previewJumpLine = line
+                            previewMode = "CODE"
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                previewKind != VisualPreviewKind.NONE && previewMode == "SPLIT" -> {
+                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        codePane(Modifier.weight(0.55f).fillMaxHeight())
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(forge.hairlineBorder)
+                        )
+                        VisualPreviewInspectorPane(
+                            relativePath = activeTab.relativePath,
+                            content = activeTab.content,
+                            onJumpToLine = { line -> previewJumpLine = line },
+                            modifier = Modifier.weight(0.45f).fillMaxHeight()
+                        )
+                    }
+                }
+                else -> codePane(Modifier.weight(1f))
+            }
         }
     }
 }

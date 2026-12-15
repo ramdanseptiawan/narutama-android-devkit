@@ -9,6 +9,29 @@ object BuildLogLocations {
     private val kotlinLocation = Regex("""^[ewi]: (.+?\.(?:kt|kts)):(\d+):(\d+)(?=[:\s]|$)""")
     private val legacyKotlinLocation = Regex("""^[ewi]: (.+?\.(?:kt|kts)):\s*\((\d+),\s*(\d+)\)""")
     private val javaLocation = Regex("""^(.+?\.java):(\d+):\s*(?:error|warning):""")
+    private val stackTraceLocation = Regex("""\bat\s+([\w.$]+)\(([\w$-]+\.(?:kt|java)):(\d+)\)""")
+    private val inlineSourceLocation = Regex("""\b([\w$-]+\.(?:kt|java)):(\d+)\b""")
+
+    fun resolveStackTrace(line: String, projectFiles: Set<String>): BuildLogLocation? {
+        if (projectFiles.isEmpty()) return null
+        val stackMatch = stackTraceLocation.find(line)
+        if (stackMatch != null) {
+            val fqMethod = stackMatch.groupValues[1]
+            val fileName = stackMatch.groupValues[2]
+            val lineNum = stackMatch.groupValues[3].toIntOrNull()?.takeIf { it > 0 } ?: return null
+            val packagePath = fqMethod.substringBeforeLast('.', "").substringBeforeLast('.', "").replace('.', '/')
+            val preferred = if (packagePath.isNotEmpty()) {
+                projectFiles.firstOrNull { it.endsWith("$packagePath/$fileName") }
+            } else null
+            val resolved = preferred ?: projectFiles.firstOrNull { it == fileName || it.endsWith("/$fileName") }
+            if (resolved != null) return BuildLogLocation(resolved, lineNum, 1)
+        }
+        val inlineMatch = inlineSourceLocation.find(line) ?: return null
+        val fileName = inlineMatch.groupValues[1]
+        val lineNum = inlineMatch.groupValues[2].toIntOrNull()?.takeIf { it > 0 } ?: return null
+        val resolved = projectFiles.firstOrNull { it == fileName || it.endsWith("/$fileName") } ?: return null
+        return BuildLogLocation(resolved, lineNum, 1)
+    }
 
     fun resolve(message: String, projectRootId: String, projectFiles: Set<String>): BuildLogLocation? {
         val diagnostic = message.trimStart()

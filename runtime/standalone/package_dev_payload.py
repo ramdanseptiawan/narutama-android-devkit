@@ -65,8 +65,6 @@ def package(args):
         maven_archive = data / "android-maven-data.zip"
         if args.seed_maven and maven_archive.is_file():
             add_archive(payload, maven_archive, "maven")
-        payload.write(Path(__file__).resolve().parents[1] / "bridge/devkitd.py", "devkitd.py")
-        payload.write(Path(__file__).resolve().parents[1] / "bridge/openai_agent.py", "openai_agent.py")
         payload.write(Path(__file__).with_name("offline-maven.gradle"), "gradle-support/offline-maven.gradle")
         if args.sqlite_jdbc_android:
             install_native(args.sqlite_jdbc_android.read_bytes(), "gradle-support/libsqlitejdbc.so", "file",
@@ -109,25 +107,16 @@ def package(args):
         helper = install_native(read_termux("libexec/git-core/git-remote-https"),
                                 "git/libexec/git-remote-https", "exec")
         mappings.append(("exec", "git/libexec/git-remote-http", helper))
-        install_native(read_termux("bin/python3.14"), "bin/python3", "exec", "libnarutama_python.so")
 
-        with tempfile.TemporaryFile() as python_stdlib:
-            subprocess.run([*adb, "/system/bin/tar", "-czf", "-", "-C", "files/usr/lib", "python3.14"],
-                           stdout=python_stdlib, check=True)
-            python_stdlib.seek(0)
-            with tarfile.open(fileobj=python_stdlib, mode="r:gz") as archive:
-                for member in archive:
-                    parts = Path(member.name).parts
-                    if (not member.isfile() or "site-packages" in parts or "__pycache__" in parts
-                            or ".." in parts or Path(member.name).is_absolute()):
-                        continue
-                    with archive.extractfile(member) as stream:
-                        raw = stream.read()
-                    destination = f"python/lib/{member.name}"
-                    if raw[:6] == b"\x7fELF\x02\x01" and int.from_bytes(raw[16:18], "little") in (2, 3):
-                        install_native(raw, destination, "file")
-                    else:
-                        payload.writestr(destination, raw)
+        # Bundle essential ARM64 CLI userland for AI coding agents (RT-03 / ADR-015).
+        # Legacy CPython 3.14 & devkitd.py are intentionally excluded (RT-01).
+        for optional_tool in ("rg", "fd", "jq", "patch", "diff", "curl", "ssh", "ssh-keygen"):
+            try:
+                raw_tool = read_termux(f"bin/{optional_tool}")
+                if raw_tool[:4] == b"\x7fELF":
+                    install_native(raw_tool, f"bin/{optional_tool}", "exec")
+            except subprocess.CalledProcessError:
+                pass
 
     packaged = SYSTEM_LIBRARIES | {"libc++_shared.so"} | {Path(destination).name for _, destination, _ in mappings}
     while missing := sorted(needed - packaged):

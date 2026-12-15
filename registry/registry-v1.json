@@ -7,8 +7,7 @@
   "profiles": [
     {
       "id": "agp90-api36-arm64",
-      "jdk": "21.0.5",
-      "jdkFallback": "17.0.13",
+      "jdk": "17",
       "gradle": "9.1.0",
       "agp": "9.0.1",
       "compileSdk": 36,

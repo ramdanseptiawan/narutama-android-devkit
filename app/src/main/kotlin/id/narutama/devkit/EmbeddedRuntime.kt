@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.os.Build
+import android.os.StatFs
 import android.system.Os
 import android.util.AtomicFile
 import id.narutama.devkit.core.runtimetermux.standalone.StandaloneRuntimeConfig
@@ -16,6 +17,14 @@ import java.io.File
 import java.nio.file.Files
 import java.util.zip.ZipInputStream
 
+data class RuntimeStartupProgress(
+    val phaseTitle: String,
+    val detail: String,
+    val progressFraction: Float? = null,
+    val extractedMiB: Long = 0L,
+    val estimatedTotalMiB: Long = 0L
+)
+
 internal class EmbeddedRuntime(private val context: Context) {
     private val startLock = Mutex()
     private val home = File(context.filesDir, "embedded-devkit")
@@ -23,12 +32,18 @@ internal class EmbeddedRuntime(private val context: Context) {
     private var preparedConfig: StandaloneRuntimeConfig? = null
     private var dnsCallbackRegistered = false
 
-    suspend fun prepareRuntimeConfig(): StandaloneRuntimeConfig = withContext(Dispatchers.IO) {
+    fun bundledAdbBinary(): File? = preparedConfig?.toolchainRoot?.resolve("bin/adb")
+
+    suspend fun prepareRuntimeConfig(
+        onProgress: (RuntimeStartupProgress) -> Unit = {}
+    ): StandaloneRuntimeConfig = withContext(Dispatchers.IO) {
         startLock.withLock {
             preparedConfig?.let { return@withLock it }
+            onProgress(RuntimeStartupProgress("Checking ARM64 Host", "Verifying arm64-v8a ABI and native library directory", 0.05f))
             require("arm64-v8a" in Build.SUPPORTED_ABIS) { "The bundled runtime requires ARM64." }
             val nativeDir = File(context.applicationInfo.nativeLibraryDir)
-            val root = preparePayload(nativeDir)
+            val root = preparePayload(nativeDir, onProgress)
+            onProgress(RuntimeStartupProgress("Configuring Toolchain", "Restoring cached SDK packages and resolver config", 0.94f))
             restoreCachedSdkPackages(root)
             val state = File(home, "state").apply { mkdirs() }
             val cache = File(context.cacheDir, "embedded-builds").apply { mkdirs() }
@@ -61,7 +76,10 @@ internal class EmbeddedRuntime(private val context: Context) {
                 "GIT_ATTR_NOSYSTEM" to "1",
                 "GIT_TEMPLATE_DIR" to home.resolve("git-template").apply { mkdirs() }.path
             )
-            StandaloneRuntimeConfig(home, root, nativeDir, env).also { preparedConfig = it }
+            StandaloneRuntimeConfig(home, root, nativeDir, env).also {
+                preparedConfig = it
+                onProgress(RuntimeStartupProgress("Runtime Ready", "ARM64 toolchain verified", 1.0f))
+            }
         }
     }
 
@@ -146,14 +164,40 @@ internal class EmbeddedRuntime(private val context: Context) {
         dnsCallbackRegistered = true
     }
 
-    private fun preparePayload(nativeDir: File): File {
+    private fun preparePayload(
+        nativeDir: File,
+        onProgress: (RuntimeStartupProgress) -> Unit
+    ): File {
         val assets = context.assets
         val version = assets.open("narutama-embedded/version").bufferedReader().use { it.readText().trim() }
         require(version.matches(Regex("[0-9a-f]{64}")))
         val root = File(context.filesDir, "embedded-toolchain/$version")
         val ready = root.resolve(".ready")
         if (!ready.isFile) {
+            val payloadBytes = runCatching { assets.openFd("narutama-embedded/payload.zip").use { it.length } }.getOrDefault(0L)
+            val estimatedUnpackedBytes = if (payloadBytes > 0L) (payloadBytes * 19L) / 10L else 600L * 1024L * 1024L
+            val estimatedTotalMiB = (estimatedUnpackedBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            val availableBytes = StatFs(context.filesDir.absolutePath).availableBytes
+            val minRequiredBytes = estimatedUnpackedBytes + 256L * 1024L * 1024L
+            if (availableBytes < minRequiredBytes) {
+                val freeMiB = availableBytes / (1024L * 1024L)
+                val needMiB = minRequiredBytes / (1024L * 1024L)
+                error("Insufficient storage to unpack Android build runtime ($freeMiB MiB free; ~$needMiB MiB required). Free up space and retry.")
+            }
+
+            onProgress(
+                RuntimeStartupProgress(
+                    phaseTitle = "Unpacking ARM64 Toolchain",
+                    detail = "First-run one-time extraction (~$estimatedTotalMiB MiB)",
+                    progressFraction = 0.08f,
+                    extractedMiB = 0L,
+                    estimatedTotalMiB = estimatedTotalMiB
+                )
+            )
             root.mkdirs()
+            var extractedBytes = 0L
+            var lastReportedBytes = 0L
+            val buf = ByteArray(128 * 1024)
             ZipInputStream(assets.open("narutama-embedded/payload.zip").buffered(128 * 1024)).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
@@ -162,15 +206,44 @@ internal class EmbeddedRuntime(private val context: Context) {
                     else {
                         destination.parentFile?.mkdirs()
                         try {
-                            destination.outputStream().use { zip.copyTo(it, 128 * 1024) }
+                            destination.outputStream().use { out ->
+                                while (true) {
+                                    val n = zip.read(buf)
+                                    if (n < 0) break
+                                    out.write(buf, 0, n)
+                                    extractedBytes += n
+                                }
+                            }
                         } catch (failure: java.io.IOException) {
                             throw java.io.IOException("Could not extract bundled runtime entry ${entry.name}", failure)
                         }
                     }
                     zip.closeEntry()
+                    if (extractedBytes - lastReportedBytes >= 8L * 1024L * 1024L) {
+                        lastReportedBytes = extractedBytes
+                        val extractedMiB = extractedBytes / (1024L * 1024L)
+                        val phaseLabel = when {
+                            entry.name.startsWith("jdk/") || entry.name.startsWith("jdks/") -> "Extracting OpenJDK 17"
+                            entry.name.startsWith("gradle/") -> "Extracting Gradle 9.1"
+                            entry.name.startsWith("sdk/") -> "Extracting Android SDK 36"
+                            entry.name.startsWith("maven/") -> "Seeding Offline Maven Cache"
+                            else -> "Unpacking ARM64 Runtime"
+                        }
+                        val frac = (0.08f + 0.78f * (extractedBytes.toFloat() / estimatedUnpackedBytes.toFloat())).coerceIn(0.08f, 0.86f)
+                        onProgress(
+                            RuntimeStartupProgress(
+                                phaseTitle = phaseLabel,
+                                detail = entry.name.substringBefore('/') + " · $extractedMiB / ~$estimatedTotalMiB MiB",
+                                progressFraction = frac,
+                                extractedMiB = extractedMiB,
+                                estimatedTotalMiB = estimatedTotalMiB
+                            )
+                        )
+                    }
                 }
             }
         }
+        onProgress(RuntimeStartupProgress("Linking 16 KB Native Tools", "Mapping verified ARM64 executables from nativeLibraryDir", 0.90f))
         assets.open("narutama-embedded/native.tsv").bufferedReader().useLines { lines ->
             lines.filter(String::isNotBlank).forEach { line ->
                 val (kind, destination, packagedFile) = line.split('\t', limit = 3)

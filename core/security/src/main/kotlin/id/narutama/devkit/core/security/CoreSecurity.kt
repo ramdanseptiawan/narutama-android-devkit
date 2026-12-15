@@ -5,6 +5,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import androidx.core.content.edit
 import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.model.DevKitException
@@ -66,7 +67,7 @@ class KeystorePairingVault(
         val encrypted = cipher.doFinal(rawToken.toByteArray(Charsets.UTF_8))
         val combined = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(encrypted, Base64.NO_WRAP)
-        prefs.edit().putString("token_$connectionId", combined).apply()
+        prefs.edit { putString("token_$connectionId", combined) }
     }
 
     fun readToken(connectionId: String): String? {
@@ -83,16 +84,108 @@ class KeystorePairingVault(
     }
 
     fun revokeToken(connectionId: String) {
-        prefs.edit().remove("token_$connectionId").apply()
+        prefs.edit { remove("token_$connectionId") }
     }
 
     fun revokeAll() {
-        prefs.edit().clear().apply()
+        prefs.edit { clear() }
     }
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    }
+}
+
+/**
+ * Keystore-backed Git HTTPS Personal Access Token (PAT) & Ed25519 SSH key manager (IDE-06).
+ * Tokens are stored encrypted via Android Keystore AES-256-GCM and supplied to `git`
+ * exclusively through an ephemeral `GIT_ASKPASS` helper — never persisted in `.git/config`.
+ */
+class GitCredentialVault(private val context: Context) {
+    private val patVault = KeystorePairingVault(
+        context = context,
+        keyAlias = "narutama_git_pat_aes256",
+        storeName = "narutama_git_credentials"
+    )
+
+    val sshDir: File
+        get() = File(context.filesDir, "narutama-ssh").apply { mkdirs() }
+
+    val sshPrivateKeyFile: File get() = File(sshDir, "id_ed25519")
+    val sshPublicKeyFile: File get() = File(sshDir, "id_ed25519.pub")
+
+    fun normalizeHost(urlOrHost: String): String {
+        val trimmed = urlOrHost.trim()
+        if (trimmed.isEmpty()) return "default"
+        if (trimmed.startsWith("git@")) {
+            return trimmed.removePrefix("git@").substringBefore(':').lowercase()
+        }
+        return runCatching {
+            java.net.URI(trimmed).host?.lowercase()
+        }.getOrNull() ?: trimmed.substringBefore('/').lowercase()
+    }
+
+    fun storePatForUrl(urlOrHost: String, token: String) {
+        val host = normalizeHost(urlOrHost)
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        patVault.storeToken("pat_$host", clean)
+        patVault.storeToken("pat_default", clean)
+    }
+
+    fun readPatForUrl(urlOrHost: String?): String? {
+        val host = urlOrHost?.let { normalizeHost(it) }
+        return (host?.let { patVault.readToken("pat_$it") }) ?: patVault.readToken("pat_default")
+    }
+
+    fun revokePatForHost(urlOrHost: String) {
+        patVault.revokeToken("pat_${normalizeHost(urlOrHost)}")
+    }
+
+    fun readSshPublicKey(): String? =
+        sshPublicKeyFile.takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun ensureAskPassScript(stateDir: File, bashPath: String): File {
+        val script = File(stateDir, "narutama-git-askpass.sh")
+        val shell = if (File(bashPath).isFile) bashPath else "/system/bin/sh"
+        val content = """
+            #!$shell
+            case "$1" in
+              *Username*|*username*) echo "oauth2" ;;
+              *) echo "${'$'}NARUTAMA_GIT_PAT" ;;
+            esac
+        """.trimIndent() + "\n"
+        if (!script.isFile || script.readText() != content) {
+            script.writeText(content)
+            script.setReadable(true, true)
+            script.setExecutable(true, true)
+        }
+        return script
+    }
+
+    fun buildGitAuthEnv(
+        remoteUrl: String?,
+        explicitToken: String?,
+        stateDir: File,
+        bashPath: String,
+        sshBinaryPath: String?
+    ): Map<String, String> {
+        val env = linkedMapOf<String, String>()
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        val token = explicitToken?.trim()?.takeIf { it.isNotEmpty() } ?: readPatForUrl(remoteUrl)
+        if (!token.isNullOrEmpty()) {
+            val askPass = ensureAskPassScript(stateDir, bashPath)
+            env["GIT_ASKPASS"] = askPass.absolutePath
+            env["NARUTAMA_GIT_PAT"] = token
+        }
+        if (sshPrivateKeyFile.isFile) {
+            val sshBin = sshBinaryPath?.takeIf { File(it).isFile } ?: "ssh"
+            val knownHosts = File(sshDir, "known_hosts").absolutePath
+            env["GIT_SSH_COMMAND"] =
+                "$sshBin -i ${sshPrivateKeyFile.absolutePath} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$knownHosts"
+        }
+        return env
     }
 }
 
@@ -116,20 +209,20 @@ object PinnedLoopbackTls {
         return host to port
     }
 
-    fun buildPinnedClient(expectedCertSha256Hex: String): OkHttpClient {
+    fun trustManager(expectedCertSha256Hex: String): X509TrustManager {
         val normalizedExpected = normalizeFingerprint(expectedCertSha256Hex)
-        require(normalizedExpected.length == 64) {
+        require(normalizedExpected.matches(Regex("[0-9a-f]{64}"))) {
             "Expected 64-char hex SHA-256 certificate fingerprint."
         }
 
-        val trustManager = object : X509TrustManager {
+        return object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 throw CertificateException("Client authentication is not supported by client trust manager.")
             }
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 if (chain.isNullOrEmpty()) {
-                    throw CertificateException("Empty server certificate chain from local bridge.")
+                    throw CertificateException("Empty loopback server certificate chain.")
                 }
                 val leaf = chain[0]
                 leaf.checkValidity()
@@ -143,7 +236,10 @@ object PinnedLoopbackTls {
 
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
+    }
 
+    fun buildPinnedClient(expectedCertSha256Hex: String): OkHttpClient {
+        val trustManager = trustManager(expectedCertSha256Hex)
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf(trustManager), SecureRandom())
 

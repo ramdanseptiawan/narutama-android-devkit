@@ -47,6 +47,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -75,9 +76,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.tooling.preview.Devices
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -137,6 +141,7 @@ class MainActivity : ComponentActivity() {
 
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
         super.onCreate(savedInstanceState)
         installingPackage = savedInstanceState?.getString("installingPackage")
         installAwaitingPermission = if (Build.VERSION.SDK_INT >= 33) {
@@ -180,7 +185,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            NarutamaDevKitTheme(themeMode = uiState.preferences.themeMode) {
+            NarutamaDevKitTheme(
+                themeMode = uiState.preferences.themeMode,
+                hapticsEnabled = uiState.preferences.hapticsEnabled
+            ) {
                 NarutamaAdaptiveAppShell(uiState = uiState, vm = vm)
             }
         }
@@ -240,13 +248,13 @@ fun NarutamaAdaptiveAppShell(
     uiState.pendingCloseTabPath?.let { path ->
         AlertDialog(
             onDismissRequest = vm::cancelCloseFileTab,
-            title = { Text("Close ${path.substringAfterLast('/')}?") },
-            text = { Text("This file has unsaved changes.") },
-            confirmButton = { TextButton(onClick = { vm.confirmCloseFileTab(save = true) }) { Text("Save and close") } },
+            title = { Text(stringResource(R.string.dialog_unsaved_title, path.substringAfterLast('/'))) },
+            text = { Text(stringResource(R.string.dialog_unsaved_body)) },
+            confirmButton = { TextButton(onClick = { vm.confirmCloseFileTab(save = true) }) { Text(stringResource(R.string.action_save_and_close)) } },
             dismissButton = {
                 androidx.compose.foundation.layout.Row {
-                    TextButton(onClick = vm::cancelCloseFileTab) { Text("Cancel") }
-                    TextButton(onClick = { vm.confirmCloseFileTab(save = false) }) { Text("Discard") }
+                    TextButton(onClick = vm::cancelCloseFileTab) { Text(stringResource(R.string.action_cancel)) }
+                    TextButton(onClick = { vm.confirmCloseFileTab(save = false) }) { Text(stringResource(R.string.action_discard)) }
                 }
             }
         )
@@ -267,14 +275,14 @@ fun NarutamaAdaptiveAppShell(
             confirmButton = {
                 androidx.compose.foundation.layout.Row {
                     TextButton(onClick = vm::saveConflictDraftAsCopy, enabled = !file.isBinary && !file.isReadOnlyLargeFile) {
-                        Text("Save As Copy")
+                        Text(stringResource(R.string.action_save_as_copy))
                     }
                     TextButton(onClick = vm::useReviewedDiskRevision, enabled = !file.isBinary && !file.isReadOnlyLargeFile) {
-                        Text("Overwrite Disk")
+                        Text(stringResource(R.string.action_overwrite_disk))
                     }
                 }
             },
-            dismissButton = { TextButton(onClick = vm::dismissDiskVersion) { Text("Cancel") } }
+            dismissButton = { TextButton(onClick = vm::dismissDiskVersion) { Text(stringResource(R.string.action_cancel)) } }
         )
     }
 
@@ -327,21 +335,79 @@ fun NarutamaAdaptiveAppShell(
         }
     }
 
+    LaunchedEffect(uiState.openEditorTabs.size, uiState.activeEditorTabPath) {
+        vm.refreshOpenTabSymbols()
+    }
+
     if (!uiState.isReady) {
-        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.Center) {
-            Column(
-                Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+        val forge = LocalForgeColors.current
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(forge.canvasBg)
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = forge.elevatedCardBg,
+                border = BorderStroke(1.dp, forge.hairlineBorder),
+                modifier = Modifier
+                    .padding(24.dp)
+                    .fillMaxWidth()
             ) {
-                val error = uiState.runtimeStartupError
-                if (error == null) {
-                    CircularProgressIndicator()
-                    Text("Starting Android build runtime…")
-                } else {
-                    Text("Android build runtime could not start")
-                    Text(error)
-                    Button(onClick = vm::startWorkspaceRuntime) { Text("Retry") }
+                Column(
+                    Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_narutama_logo),
+                        contentDescription = stringResource(R.string.studio_full_title),
+                        tint = Color.Unspecified,
+                        modifier = Modifier.size(56.dp)
+                    )
+                    Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge)
+                    val error = uiState.runtimeStartupError
+                    if (error == null) {
+                        val prog = uiState.runtimeStartupProgress
+                        Text(
+                            text = prog.phaseTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = forge.cyanFocus
+                        )
+                        if (prog.progressFraction != null) {
+                            LinearProgressIndicator(
+                                progress = { prog.progressFraction },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = forge.cyanFocus,
+                                trackColor = forge.hairlineBorder
+                            )
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth(),
+                                color = forge.cyanFocus,
+                                trackColor = forge.hairlineBorder
+                            )
+                        }
+                        Text(
+                            text = prog.detail,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = forge.mutedText
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.runtime_error_title),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = forge.coralError
+                        )
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(onClick = vm::startWorkspaceRuntime) { Text(stringResource(R.string.runtime_retry)) }
+                    }
                 }
             }
         }
@@ -413,13 +479,13 @@ fun NarutamaAdaptiveAppShell(
                                     ) {
                                         Icon(
                                             imageVector = dest.icon(),
-                                            contentDescription = dest.title,
+                                            contentDescription = stringResource(dest.titleRes),
                                             tint = if (selected) forge.cyanFocus else forge.mutedText,
                                             modifier = Modifier.size(19.dp)
                                         )
                                         Spacer(Modifier.height(2.dp))
                                         Text(
-                                            text = dest.title,
+                                            text = stringResource(dest.titleRes),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (selected) forge.cyanFocus else forge.mutedText,
                                             maxLines = 1
@@ -446,7 +512,7 @@ fun NarutamaAdaptiveAppShell(
                             ) {
                                 Icon(
                                     imageVector = TopLevelDestination.SETTINGS.icon(),
-                                    contentDescription = TopLevelDestination.SETTINGS.title,
+                                    contentDescription = stringResource(TopLevelDestination.SETTINGS.titleRes),
                                     tint = if (settingsSelected) forge.cyanFocus else forge.mutedText,
                                     modifier = Modifier.size(19.dp)
                                 )
@@ -502,13 +568,13 @@ fun NarutamaAdaptiveAppShell(
                                         ) {
                                             Icon(
                                                 imageVector = dest.icon(),
-                                                contentDescription = dest.title,
+                                                contentDescription = stringResource(dest.titleRes),
                                                 tint = if (selected) forge.cyanFocus else forge.mutedText,
                                                 modifier = Modifier.size(19.dp)
                                             )
                                         }
                                         Text(
-                                            text = dest.title,
+                                            text = stringResource(dest.titleRes),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = if (selected) forge.cyanFocus else forge.mutedText,
                                             maxLines = 1
@@ -528,6 +594,7 @@ fun NarutamaAdaptiveAppShell(
                 when (uiState.currentDestination) {
                     TopLevelDestination.PROJECTS -> ProjectsScreen(
                         projects = uiState.projects,
+                        recentArtifacts = uiState.artifacts.take(3),
                         errorBanner = null,
                         cloneInProgress = uiState.cloneInProgress,
                         cloneError = uiState.cloneError,
@@ -537,6 +604,8 @@ fun NarutamaAdaptiveAppShell(
                         contentPadding = listContentPadding,
                         onCreateTemplate = vm::createTemplateProject,
                         onCloneHttps = vm::cloneHttpsProject,
+                        sshPublicKey = uiState.sshPublicKey,
+                        onEnsureSshKey = vm::ensureEd25519SshKey,
                         onResetCloneError = vm::resetCloneError,
                         onExportSanitizedZipClick = { proj ->
                             vm.prepareProjectZipExport(proj)
@@ -554,6 +623,7 @@ fun NarutamaAdaptiveAppShell(
                             vm.runBuildTask(BuildTask.ASSEMBLE_DEBUG, uiState.preferences.buildOffline, proj)
                             requestBuildNotifications()
                         },
+                        onInstallRecentArtifact = vm::installArtifactApk,
                         onRenameProject = vm::renameProject,
                         onToggleTrust = vm::setProjectTrust,
                         onDeleteProject = vm::deleteProject,
@@ -594,9 +664,27 @@ fun NarutamaAdaptiveAppShell(
                         gitDiff = uiState.gitDiff,
                         gitBranches = uiState.gitBranches,
                         gitCommits = uiState.gitCommits,
+                        gitCheckpoints = uiState.gitCheckpoints,
+                        gitStashes = uiState.gitStashes,
+                        onCreateGitCheckpoint = vm::createGitCheckpoint,
+                        onRecoverGitCheckpoint = vm::recoverGitCheckpoint,
+                        onAcceptGitHunk = vm::acceptGitHunk,
+                        onDiscardGitHunk = vm::discardGitHunk,
+                        onStashSaveGit = vm::stashSaveGit,
+                        onStashPopGit = vm::stashPopGit,
+                        onUnshallowGit = vm::unshallowGit,
+                        onResolveGitConflict = vm::resolveGitConflict,
                         searchResults = uiState.searchResults,
                         searchInProgress = uiState.searchInProgress,
                         logcatLines = uiState.logcatLines,
+                        wirelessAdb = uiState.wirelessAdb,
+                        buildPhaseProgress = uiState.buildPhaseProgress,
+                        onStartWirelessAdbDiscovery = vm::startWirelessAdbDiscovery,
+                        onOpenWirelessAdbPairingNotification = vm::openWirelessAdbPairingNotification,
+                        onPairWirelessAdb = vm::pairWirelessAdb,
+                        onConnectWirelessAdb = vm::connectWirelessAdb,
+                        onDisconnectWirelessAdb = vm::disconnectWirelessAdb,
+                        onRunArtifactViaAdb = vm::runArtifactViaAdb,
                         requestedTab = uiState.requestedWorkspaceTab,
                         onRequestedTabConsumed = vm::consumeRequestedWorkspaceTab,
                         onGoToProjects = { vm.navigateTo(TopLevelDestination.PROJECTS) },
@@ -658,6 +746,8 @@ fun NarutamaAdaptiveAppShell(
                         onCheckoutBranchGit = vm::checkoutGitBranch,
                         onPullGit = vm::pullGit,
                         onPushGit = vm::pushGit,
+                        onSelectTheme = vm::setThemeMode,
+                        projectSymbols = uiState.projectSymbols,
                         modifier = Modifier
                             .fillMaxSize()
                             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
@@ -667,6 +757,12 @@ fun NarutamaAdaptiveAppShell(
                     TopLevelDestination.AGENTS -> AgentsManagerScreen(
                         agents = uiState.agents,
                         activeProjectName = uiState.activeProject?.displayName,
+                        mcpServerEnabled = uiState.mcpServerEnabled,
+                        mcpEndpointUrl = uiState.mcpEndpointUrl,
+                        onToggleMcpServer = vm::toggleMcpServer,
+                        companionAgentPackSummary = uiState.companionPacks
+                            .firstOrNull { it.packageName.endsWith(".agents") && it.installed && it.signatureVerified }
+                            ?.let { "${it.displayName} v${it.versionName ?: "?"} · ${it.discoveredBinaries.size} verified 16 KB ELFs" },
                         contentPadding = listContentPadding,
                         onConfigureOpenAiAgent = vm::configureOpenAiAgent,
                         onLaunchAgentPty = { agentId ->
@@ -682,6 +778,11 @@ fun NarutamaAdaptiveAppShell(
                         components = uiState.components,
                         doctorReport = uiState.doctorReport,
                         runtimeReady = uiState.isReady,
+                        phantomProcessAtRisk = uiState.phantomProcessAtRisk,
+                        phantomProcessStatus = uiState.phantomProcessStatus,
+                        phantomProcessDetail = uiState.phantomProcessDetail,
+                        companionPacks = uiState.companionPacks,
+                        onOpenDeveloperOptions = vm::openDeveloperOptions,
                         contentPadding = listContentPadding,
                         onRunDoctor = vm::runDoctor,
                         onInstallOrRepairComponent = vm::installOrRepairComponent,
@@ -702,6 +803,7 @@ fun NarutamaAdaptiveAppShell(
                         onSelectGradleJdk = vm::selectGradleJdk,
                         onSetBuildOffline = vm::setBuildOffline,
                         onSetUseGradleDaemon = vm::setUseGradleDaemon,
+                        onSetHapticsEnabled = vm::setHapticsEnabled,
                         onSetLocalAnalyticsOptIn = vm::setLocalAnalytics,
                         onExportDiagnostics = { exportDiagnosticsLauncher.launch("narutama-diagnostics.txt") },
                         onClearAllCaches = vm::clearAllCaches

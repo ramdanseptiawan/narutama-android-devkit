@@ -31,7 +31,7 @@ import urllib.parse
 import uuid
 import zipfile
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from xml.etree import ElementTree
 from dataclasses import dataclass
 from pathlib import Path
@@ -293,6 +293,22 @@ def gradle_jvm_args(project: Path, gradle_home: Path, max_heap: int) -> str:
     return " ".join([f"-Xmx{max_heap}m", *retained])
 
 
+class _ResourceTreeBuilder(ElementTree.TreeBuilder):
+    def doctype(self, name, pubid, system):
+        raise ElementTree.ParseError("Document types are not allowed in Android strings")
+
+
+def _app_label(strings: str) -> str | None:
+    parser = ElementTree.XMLParser(target=_ResourceTreeBuilder())
+    try:
+        parser.feed(strings)
+        resources = parser.close()
+    except ElementTree.ParseError:
+        return None
+    label = resources.find("string[@name='app_name']")
+    return "".join(label.itertext()).strip() if label is not None else None
+
+
 def workspace_identity(root: Path) -> tuple[str | None, str]:
     def read(path: Path) -> str:
         try:
@@ -320,12 +336,7 @@ def workspace_identity(root: Path) -> tuple[str | None, str]:
             application_id = ""
         if not name:
             strings = read(module / "src/main/res/values/strings.xml")
-            if strings:
-                try:
-                    label = ElementTree.fromstring(strings).find("string[@name='app_name']")
-                    name = "".join(label.itertext()).strip() if label is not None else None
-                except ElementTree.ParseError:
-                    pass
+            name = _app_label(strings)
         return name, application_id
     return name, ""
 
@@ -504,25 +515,25 @@ class DevKitDaemon:
             self._seed_initial_project()
 
     def _load_tokens(self) -> dict[str, str]:
-        if self.tokens_file.exists():
-            try:
-                return json.loads(self.tokens_file.read_text("utf-8"))
-            except Exception:
-                pass
-        return {}
+        try:
+            tokens = json.loads(self.tokens_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(tokens, dict):
+            return {}
+        return {key: value for key, value in tokens.items() if key and isinstance(value, str)}
 
     def _save_tokens(self):
-        self.tokens_file.write_text(json.dumps(self.active_tokens), "utf-8")
-        os.chmod(self.tokens_file, 0o600)
+        atomic_json(self.tokens_file, self.active_tokens)
 
     def _load_projects(self) -> dict[str, dict]:
-        if self.projects_meta_file.exists():
-            try:
-                items = json.loads(self.projects_meta_file.read_text("utf-8"))
-                return {p["id"]: p for p in items}
-            except Exception:
-                pass
-        return {}
+        try:
+            items = json.loads(self.projects_meta_file.read_text("utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(items, list):
+            return {}
+        return {p["id"]: p for p in items if isinstance(p, dict) and isinstance(p.get("id"), str)}
 
     def _save_projects(self):
         staged = self.projects_meta_file.with_suffix(".tmp")
@@ -917,14 +928,12 @@ class DevKitDaemon:
 
         stat = os.statvfs(str(self.home_dir))
         free_mib = (stat.f_bavail * stat.f_frsize) // (1024 * 1024)
-        total_ram_mib = 11044
-        try:
+        total_ram_mib = 0
+        with suppress(OSError, ValueError):
             for line in Path("/proc/meminfo").read_text().splitlines():
                 if line.startswith("MemTotal:"):
-                    total_ram_mib = int(line.split()[1]) // 1024
+                    total_ram_mib = int(line.removeprefix("MemTotal:").removesuffix("kB").strip()) // 1024
                     break
-        except Exception:
-            pass
 
         sdk_root = Path(os.environ.get("ANDROID_HOME") or self.home_dir / "sdk")
         sdk_platforms = [
@@ -1152,13 +1161,13 @@ class DevKitDaemon:
                     fp = root / rel
                     txt = fp.read_text("utf-8", errors="replace") if fp.is_file() else ""
                     lines = txt.splitlines()
-                    patch = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(f"+{l}" for l in lines[:120])
+                    patch = f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(f"+{line}" for line in lines[:120])
                     adds, dels = len(lines), 0
                 else:
                     d_res = subprocess.run(["git", "diff", "HEAD", "--", rel], cwd=root, capture_output=True, text=True)
                     patch = d_res.stdout.strip()
-                    adds = sum(1 for l in patch.splitlines() if l.startswith("+") and not l.startswith("+++"))
-                    dels = sum(1 for l in patch.splitlines() if l.startswith("-") and not l.startswith("---"))
+                    adds = sum(1 for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++"))
+                    dels = sum(1 for line in patch.splitlines() if line.startswith("-") and not line.startswith("---"))
                 hunks.append({
                     "relativePath": rel,
                     "changeType": ch["changeType"],
@@ -1989,7 +1998,9 @@ async def ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | Non
 
 async def handle_ws_pty(daemon: DevKitDaemon, sess: PtySession,
                         reader: asyncio.StreamReader, writer: asyncio.StreamWriter, ws_key: str):
-    accept = base64.b64encode(hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+    # RFC 6455 requires SHA-1 for this protocol handshake. Authentication is separate.
+    challenge = hashlib.sha1((ws_key + WS_GUID).encode("ascii"), usedforsecurity=False)
+    accept = base64.b64encode(challenge.digest()).decode("ascii")
     handshake = (
         "HTTP/1.1 101 Switching Protocols\r\n"
         "Upgrade: websocket\r\n"
@@ -2032,10 +2043,10 @@ async def handle_ws_pty(daemon: DevKitDaemon, sess: PtySession,
             elif opcode == 0x01:  # Text control JSON
                 try:
                     ctrl = json.loads(payload.decode("utf-8"))
-                    if ctrl.get("type") == "resize":
+                    if isinstance(ctrl, dict) and ctrl.get("type") == "resize":
                         sess.resize(int(ctrl.get("cols", 100)), int(ctrl.get("rows", 32)))
-                except Exception:
-                    pass
+                except (TypeError, ValueError, OverflowError):
+                    continue
             elif opcode == 0x02:  # Binary STDIN_DATA: [0x00][8-byte seq][raw stdin]
                 raw_in = payload[9:] if (len(payload) >= 9 and payload[0] == 0) else payload
                 if sess.master_fd >= 0 and raw_in:
@@ -2707,10 +2718,8 @@ async def handle_client(daemon: DevKitDaemon, reader: asyncio.StreamReader, writ
     except Exception as exc:
         await send_http_json(writer, 500, {"code": "BRIDGE_ERROR", "message": str(exc)[:180], "recoverable": True})
     finally:
-        try:
+        with suppress(OSError):
             writer.close()
-        except Exception:
-            pass
 
 
 async def main():

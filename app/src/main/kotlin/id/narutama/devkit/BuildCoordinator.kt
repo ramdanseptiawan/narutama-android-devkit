@@ -3,7 +3,10 @@ package id.narutama.devkit
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
+import id.narutama.devkit.core.common.GradlePhaseTracker
 import id.narutama.devkit.core.model.Artifact
+import id.narutama.devkit.core.model.BuildPhaseProgress
 import id.narutama.devkit.core.model.BuildRequest
 import id.narutama.devkit.core.model.BuildSigning
 import id.narutama.devkit.core.model.BuildTask
@@ -36,6 +39,7 @@ internal data class BuildState(
     val projectName: String? = null,
     val snapshot: JobSnapshot? = null,
     val events: List<JobEvent> = emptyList(),
+    val phaseProgress: BuildPhaseProgress? = null,
     val artifacts: List<Artifact>? = null,
     val message: String? = null,
     val readyToInstall: List<FinishedBuild> = emptyList()
@@ -51,6 +55,7 @@ internal class BuildCoordinator(private val context: Context, private val contai
     private val backend get() = container.runtimeBackend
     private val queue = ArrayDeque<Pending>()
     private val checkpoint = context.getSharedPreferences("active_build", Context.MODE_PRIVATE)
+    private val buildHistoryPrefs = context.getSharedPreferences("build_phase_history", Context.MODE_PRIVATE)
     private val mutableState = MutableStateFlow(BuildState())
     val state = mutableState.asStateFlow()
     private var serviceRequested = false
@@ -111,23 +116,33 @@ internal class BuildCoordinator(private val context: Context, private val contai
         mutableState.update { if (it.snapshot?.id == id) it.copy(snapshot = cancelled) else it }
     }
 
-    suspend fun drain(onStarted: (String) -> Unit, onFinished: (String, String) -> Unit) {
+    suspend fun cancelActive() {
+        val activeId = mutableState.value.snapshot?.takeIf { !it.status.isTerminal }?.id ?: return
+        runCatching { cancel(activeId) }
+    }
+
+    suspend fun drain(
+        onStarted: (String) -> Unit,
+        onProgressUpdate: (project: String, activeTask: String) -> Unit = { _, _ -> },
+        onFinished: (project: String, result: String, hasInstallableApk: Boolean) -> Unit
+    ) {
         checkpoint.getString("job", null)?.let { id ->
             val name = checkpoint.getString("project", null) ?: "Android project"
             onStarted(name)
             begin(name)
             try {
                 container.prepareRuntime()
-                val result = observe(JobId(id))
+                val result = observe(JobId(id), name, offline = false, onProgressUpdate = onProgressUpdate)
                 finish(result, checkpoint.getBoolean("install", false))
-                onFinished(name, result.snapshot.status.notice)
+                val hasApk = result.snapshot.status == JobStatus.SUCCEEDED && result.artifacts.any { it.isDirectlyInstallable }
+                onFinished(name, result.snapshot.status.notice, hasApk)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 container.database.reconcileStaleJobsOnStartup()
                 val notice = "Build interrupted. Run it again from the workspace."
                 mutableState.update { it.copy(message = notice) }
-                onFinished(name, notice)
+                onFinished(name, notice, false)
             }
             clearCheckpoint()
         }
@@ -140,12 +155,18 @@ internal class BuildCoordinator(private val context: Context, private val contai
             try {
                 val settings = container.preferencesRepository.preferencesFlow.first()
                 val ram = container.telemetryReader.readDeviceTelemetry().availableRamMiB
+                val thermalThrottled = container.telemetryReader.isThermalThrottled()
+                val baseOptions = settings.buildOptions(ram, next.offline)
+                val governedOptions = if (thermalThrottled && baseOptions.workers > 1) {
+                    mutableState.update { it.copy(message = "Thermal governor active: capping Gradle to 1 worker.") }
+                    baseOptions.copy(workers = 1)
+                } else baseOptions
                 val target = next.target
                 val debugTask = next.task == BuildTask.ASSEMBLE_DEBUG || next.task == BuildTask.TEST_DEBUG_UNIT_TEST
                 val request = BuildRequest(
                     next.project.id, next.project.profileId, next.task,
                     module = target?.module ?: ":app",
-                    options = settings.buildOptions(ram, next.offline),
+                    options = governedOptions,
                     idempotencyKey = next.label.id, signing = next.signing,
                     variant = target?.variant?.takeIf { debugTask },
                     customTask = next.customTask
@@ -153,28 +174,32 @@ internal class BuildCoordinator(private val context: Context, private val contai
                 container.prepareRuntime()
                 val id = start(request)
                 withContext(Dispatchers.IO) {
-                    checkpoint.edit().putString("job", id.value).putString("project", next.project.displayName)
-                        .putBoolean("install", next.install).commit()
+                    checkpoint.edit(commit = true) {
+                        putString("job", id.value)
+                        putString("project", next.project.displayName)
+                        putBoolean("install", next.install)
+                    }
                 }
-                val result = observe(id)
+                val result = observe(id, next.project.displayName, offline = next.offline, onProgressUpdate = onProgressUpdate)
                 finish(result, next.install)
-                onFinished(next.project.displayName, result.snapshot.status.notice)
+                val hasApk = result.snapshot.status == JobStatus.SUCCEEDED && result.artifacts.any { it.isDirectlyInstallable }
+                onFinished(next.project.displayName, result.snapshot.status.notice, hasApk)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 val message = e.message ?: "Could not finish the build."
                 mutableState.update { it.copy(message = message) }
-                onFinished(next.project.displayName, "Build failed. Open Narutama for details.")
+                onFinished(next.project.displayName, "Build failed. Open Narutama for details.", false)
             }
             clearCheckpoint()
         }
     }
 
     private fun begin(name: String) = mutableState.update {
-        it.copy(projectName = name, snapshot = null, events = emptyList(), artifacts = null, message = null)
+        it.copy(projectName = name, snapshot = null, events = emptyList(), phaseProgress = null, artifacts = null, message = null)
     }
 
-    private suspend fun clearCheckpoint() = withContext(Dispatchers.IO) { checkpoint.edit().clear().commit() }
+    private suspend fun clearCheckpoint() = withContext(Dispatchers.IO) { checkpoint.edit(commit = true) { clear() } }
 
     private suspend fun start(request: BuildRequest): JobId {
         repeat(5) {
@@ -195,16 +220,32 @@ internal class BuildCoordinator(private val context: Context, private val contai
         return backend.jobStatus(id)
     }
 
-    private suspend fun observe(id: JobId): FinishedBuild = coroutineScope {
+    private suspend fun observe(
+        id: JobId,
+        projectName: String,
+        offline: Boolean,
+        onProgressUpdate: (project: String, activeTask: String) -> Unit
+    ): FinishedBuild = coroutineScope {
         var snapshot = status(id)
-        mutableState.update { it.copy(snapshot = snapshot) }
+        val prevDuration = buildHistoryPrefs.getLong("dur_${snapshot.projectId}_${snapshot.task.name}", -1L).takeIf { it > 0L }
+        val tracker = GradlePhaseTracker(previousTotalDurationMs = prevDuration, isOfflineRun = offline)
+        var lastNotifiedTask: String? = null
+        mutableState.update { it.copy(snapshot = snapshot, phaseProgress = tracker.snapshot()) }
         val logs = launch {
             var after = 0L
             while (mutableState.value.snapshot?.let { !it.status.isTerminal || after < it.lastSeq } == true) {
                 try {
                     backend.observeJob(id, after).collect { event ->
                         after = event.seq
-                        mutableState.update { it.copy(events = (it.events + event).takeLast(1500)) }
+                        val phaseSnap = tracker.onLine(event.message)
+                        val taskLabel = tracker.currentTaskLabel()
+                        if (taskLabel != null && taskLabel != lastNotifiedTask) {
+                            lastNotifiedTask = taskLabel
+                            onProgressUpdate(projectName, taskLabel)
+                        }
+                        mutableState.update {
+                            it.copy(events = (it.events + event).takeLast(1500), phaseProgress = phaseSnap)
+                        }
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -218,9 +259,14 @@ internal class BuildCoordinator(private val context: Context, private val contai
             while (!snapshot.status.isTerminal) {
                 delay(1_000)
                 snapshot = status(id)
-                mutableState.update { it.copy(snapshot = snapshot) }
+                mutableState.update { it.copy(snapshot = snapshot, phaseProgress = tracker.snapshot()) }
             }
             withTimeoutOrNull(2_500) { state.first { (it.events.lastOrNull()?.seq ?: 0) >= snapshot.lastSeq } }
+            val finalPhase = tracker.snapshot()
+            mutableState.update { it.copy(phaseProgress = finalPhase) }
+            if (snapshot.status == JobStatus.SUCCEEDED && finalPhase.totalElapsedMs > 0L) {
+                buildHistoryPrefs.edit { putLong("dur_${snapshot.projectId}_${snapshot.task.name}", finalPhase.totalElapsedMs) }
+            }
         } finally {
             logs.cancel()
         }

@@ -6,16 +6,65 @@ import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
+import android.provider.Settings
 import id.narutama.devkit.core.model.DeviceTelemetry
 
+data class PhantomProcessProbe(
+    val atRisk: Boolean,
+    val statusLabel: String,
+    val detail: String,
+    val remediation: String? = null
+)
+
 class DeviceTelemetryReader(private val context: Context) {
+    fun isThermalThrottled(): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+    }
+
+    fun registerThermalListener(onStatusChanged: (Int) -> Unit): PowerManager.OnThermalStatusChangedListener {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            onStatusChanged(status)
+        }
+        runCatching { pm.addThermalStatusListener(listener) }
+        return listener
+    }
+
+    fun unregisterThermalListener(listener: PowerManager.OnThermalStatusChangedListener) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        runCatching { pm.removeThermalStatusListener(listener) }
+    }
+
+    /**
+     * Detects Android 12–16 PhantomProcessList child-process restriction risk (RT-04).
+     */
+    fun probePhantomProcessRisk(): PhantomProcessProbe {
+        val monitorEnabled = runCatching {
+            Settings.Global.getInt(context.contentResolver, "settings_enable_monitor_phantom_procs", 1)
+        }.getOrDefault(1)
+        return if (monitorEnabled == 0) {
+            PhantomProcessProbe(
+                atRisk = false,
+                statusLabel = "Disabled (Safe)",
+                detail = "Child process restrictions are disabled on Android ${Build.VERSION.RELEASE}."
+            )
+        } else {
+            PhantomProcessProbe(
+                atRisk = true,
+                statusLabel = "Restriction Active",
+                detail = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) may terminate long-running Gradle workers or AI CLI subprocesses (SIGKILL / exit 137).",
+                remediation = "Open Developer Options -> enable 'Disable child process restrictions'."
+            )
+        }
+    }
     fun readDeviceTelemetry(): DeviceTelemetry {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memInfo = ActivityManager.MemoryInfo()
         am.getMemoryInfo(memInfo)
 
         val statFs = StatFs(Environment.getDataDirectory().path)
-        val freeMiB = (statFs.availableBlocksLong * statFs.blockSizeLong) / (1024L * 1024L)
+        val freeMiB = statFs.availableBytes / (1024L * 1024L)
         val totalRamMiB = memInfo.totalMem / (1024L * 1024L)
         val availRamMiB = memInfo.availMem / (1024L * 1024L)
 

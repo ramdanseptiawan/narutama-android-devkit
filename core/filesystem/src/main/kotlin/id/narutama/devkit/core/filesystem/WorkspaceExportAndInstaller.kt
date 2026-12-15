@@ -5,9 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
 import id.narutama.devkit.core.common.SafePathValidator
-import id.narutama.devkit.core.common.Sha256Hasher
+import id.narutama.devkit.core.common.verifyStagedApk
 import id.narutama.devkit.core.model.Artifact
-import id.narutama.devkit.core.model.DevKitException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -74,18 +73,7 @@ class WorkspaceExportAndInstaller(private val context: Context) {
         fileProviderAuthority: String,
         returnResult: Boolean = false
     ): Intent {
-        if (!artifact.isDirectlyInstallable) {
-            throw DevKitException.SecurityViolationException(
-                "Android App Bundles (.aab) are distribution archives and cannot be installed directly on-device."
-            )
-        }
-        val actualHash = Sha256Hasher.sha256Hex(stagedApkFile.readBytes())
-        if (!actualHash.equals(artifact.sha256, ignoreCase = true)) {
-            stagedApkFile.delete()
-            throw DevKitException.SecurityViolationException(
-                "Staged APK SHA-256 mismatch! Expected ${artifact.sha256}, found $actualHash. Aborting install."
-            )
-        }
+        verifyStagedApk(stagedApkFile, artifact)
         val contentUri: Uri = FileProvider.getUriForFile(
             context,
             fileProviderAuthority,

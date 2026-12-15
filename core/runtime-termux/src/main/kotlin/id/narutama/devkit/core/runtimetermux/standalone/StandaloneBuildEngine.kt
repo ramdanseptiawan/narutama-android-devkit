@@ -2,6 +2,7 @@ package id.narutama.devkit.core.runtimetermux.standalone
 
 import android.os.Build
 import android.os.StatFs
+import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.common.BuildDiagnosticClassifier
 import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.BuildDiagnostic
@@ -206,10 +207,14 @@ internal class StandaloneBuildEngine(
         val offlineReady = bundledMavenCount > 0 || File(cfg.gradleHomeDir, "caches/modules-2").isDirectory
         val stat = StatFs(cfg.homeDir.absolutePath)
         val freeMiB = stat.availableBytes / (1024L * 1024L)
+        val userlandBinDir = File(cfg.toolchainRoot, "bin")
+        val availableCliTools = listOf("bash", "git", "openssl", "rg", "fd", "jq", "patch", "diff", "curl", "ssh")
+            .filter { File(userlandBinDir, it).exists() }
         val checks = listOf(
-            DoctorCheckItem("inprocess-engine", "Kotlin In-Process Runtime", "JNI PTY + Local Engine", HealthStatus.HEALTHY, "in-process", "Zero-overhead in-process runtime active (no Python bridge).", null, now),
+            DoctorCheckItem("inprocess-engine", "Kotlin In-Process Runtime", "JNI PTY + Local Engine", HealthStatus.HEALTHY, "in-process", "Zero-overhead in-process runtime active (zero Python bridge).", null, now),
             DoctorCheckItem("termux-abi", "Host Kernel ABI", "Build.SUPPORTED_ABIS", if ("arm64-v8a" in Build.SUPPORTED_ABIS) HealthStatus.HEALTHY else HealthStatus.WARNING, Build.SUPPORTED_ABIS.firstOrNull(), "Native ARM64 standalone runtime.", null, now),
             DoctorCheckItem("termux-git", "Git VCS Engine", "git --version", if (gitOk) HealthStatus.HEALTHY else HealthStatus.WARNING, gitOut.ifBlank { "not installed" }, if (gitOk) "Bundled Git ready." else "Git binary unavailable.", null, now),
+            DoctorCheckItem("cli-userland", "POSIX & AI Agent CLI Userland", userlandBinDir.path, if (availableCliTools.size >= 3) HealthStatus.HEALTHY else HealthStatus.WARNING, "${availableCliTools.size} tools", "Bundled in PATH: ${availableCliTools.joinToString(", ").ifBlank { "none" }}", null, now),
             DoctorCheckItem("termux-jdk", "OpenJDK ARM64 Runtime", "java -version", if (javaOk) HealthStatus.HEALTHY else HealthStatus.WARNING, javaOut.ifBlank { "not installed" }, if (javaOk) "Native Bionic ARM64 JVM verified." else "JDK missing.", null, now),
             DoctorCheckItem("termux-aapt2", "ARM64 Native AAPT2 Compiler", "aapt2 version", if (aaptOk) HealthStatus.HEALTHY else HealthStatus.WARNING, aaptOut.ifBlank { "not installed" }, if (aaptOk) "ARM64 AAPT2 override ready." else "AAPT2 missing.", null, now),
             DoctorCheckItem("termux-sdk", "Android SDK", File(cfg.sdkDir, "platforms").path, if (sdkPlatforms.isNotEmpty()) HealthStatus.HEALTHY else HealthStatus.FAILED, sdkPlatforms.firstOrNull(), if (sdkPlatforms.isNotEmpty()) "Installed APIs · ${sdkPlatforms.joinToString(", ")}" else "No SDK platforms installed.", null, now),
@@ -587,7 +592,7 @@ internal class StandaloneBuildEngine(
                 fileName = staged.name,
                 relativeRef = src.relativeTo(projectRoot).invariantSeparatorsPath,
                 sizeBytes = staged.length(),
-                sha256 = StandaloneUtils.sha256File(staged),
+                sha256 = Sha256Hasher.sha256Hex(staged),
                 signatureVerified = verified,
                 reusedFromUpToDate = false,
                 createdAtEpochMs = System.currentTimeMillis()
@@ -646,10 +651,9 @@ internal class StandaloneBuildEngine(
 
     private fun findApksignerJar(sdkDir: File): File? =
         File(sdkDir, "build-tools").listFiles().orEmpty()
-            .filter { it.isDirectory }
-            .map { File(it, "lib/apksigner.jar") }
-            .filter { it.isFile }
-            .maxByOrNull { it.parentFile.parentFile.name }
+            .filter { it.resolve("lib/apksigner.jar").isFile }
+            .maxByOrNull { it.name }
+            ?.resolve("lib/apksigner.jar")
 
     private fun wrapperCacheState(projectRoot: File, gradleHome: File): Pair<Boolean, Boolean> {
         if (!File(projectRoot, "gradle/wrapper/gradle-wrapper.jar").isFile) return false to true

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Narutama" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/narutama_obsidian_bg</item>
+    </style>
+
+    <style name="Theme.Narutama.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">@color/narutama_obsidian_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/ic_narutama_logo</item>
+        <item name="postSplashScreenTheme">@style/Theme.Narutama</item>
+    </style>
+</resources>

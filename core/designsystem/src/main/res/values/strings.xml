@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_no_active_title">No Active Workspace</string>
+    <string name="workspace_no_active_body">Open an Android project or create a template from Projects to start coding.</string>
+    <string name="workspace_go_to_projects">Go to Projects</string>
+    <string name="workspace_command_palette">Command Palette</string>
+    <string name="workspace_command_placeholder">Type a file, symbol, Gradle task, Git action, agent, or theme…</string>
+    <string name="workspace_run_debug">Run Debug</string>
+    <string name="workspace_run_short">Run</string>
+    <string name="workspace_trust_repo">Trust Repo</string>
+    <string name="workspace_project_files">PROJECT FILES</string>
+    <string name="workspace_open_prompt">Open a file from the Project Tree or press Ctrl+K.</string>
+    <string name="agents_title">AI Coding CLI Agents &amp; Adapters</string>
+    <string name="agents_subtitle">Real CLI processes running in your canonical workspace PTY. Authentication stays 100% provider-owned (BYOA/BYOK).</string>
+    <string name="agents_mcp_title">Local MCP / ACP Workspace Broker</string>
+    <string name="env_title">Environment &amp; Toolchain Doctor</string>
+    <string name="env_companion_packs_title">Signed Companion Tooling Packs (W^X)</string>
+    <string name="settings_language_title">App Language (EN / ID)</string>
+    <string name="settings_language_desc">Switch Narutama UI between English and Bahasa Indonesia via Android Per-App Language Preferences.</string>
+    <string name="settings_language_action">Change Language</string>
+</resources>

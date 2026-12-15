@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Local loopback TLS bridge + Maven/Git/AI provider outbound connectivity -->
     <uses-permission android:name="android.permission.INTERNET" />
@@ -19,6 +20,8 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="id.narutama.devkit.pack.agents" />
+        <package android:name="id.narutama.devkit.pack.jdk21" />
     </queries>
 
     <application
@@ -26,12 +29,14 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
-        android:icon="@drawable/ic_narutama_logo"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/standalone_app_name"
-        android:roundIcon="@drawable/ic_narutama_logo"
+        android:localeConfig="@xml/locales_config"
+        tools:targetApi="33"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/Theme.Narutama.Starting">
 
         <activity
             android:name=".MainActivity"
@@ -49,6 +54,10 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keep the CPU available for a user-initiated local Gradle build and report its result." />
         </service>
+
+        <receiver
+            android:name=".WirelessAdbPairingReceiver"
+            android:exported="false" />
 
         <!-- Narrowly scoped FileProvider for SHA-256 verified APK staging (architecture.md §9.4) -->
         <provider

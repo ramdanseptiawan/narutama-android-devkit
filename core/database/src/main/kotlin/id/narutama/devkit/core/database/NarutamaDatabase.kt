@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import androidx.core.database.sqlite.transaction
 import id.narutama.devkit.core.common.SecretRedactor
 import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.BuildTask
@@ -324,15 +325,10 @@ class NarutamaDatabase(
     }
 
     private fun upsertWithoutReplacing(table: String, id: String, values: ContentValues) {
-        val database = writableDatabase
-        database.beginTransactionNonExclusive()
-        try {
-            if (database.update(table, values, "id = ?", arrayOf(id)) == 0) {
-                database.insertOrThrow(table, null, values)
+        writableDatabase.transaction(exclusive = false) {
+            if (update(table, values, "id = ?", arrayOf(id)) == 0) {
+                insertOrThrow(table, null, values)
             }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
         }
     }
 

@@ -31,17 +31,13 @@ val embeddedPayload: File = (
         ?: rootProject.file("../narutama-arm64-payload").takeIf { it.isDirectory }?.absolutePath
 )?.let { file(it) } ?: cachedPayloadDir
 
-val runtimeSources = listOf("devkitd.py", "openai_agent.py").map { rootProject.file("runtime/bridge/$it") }
-
 val prepareEmbeddedRuntimePayload by tasks.registering {
-    description = "Auto-downloads the pinned ARM64 runtime payload from GitHub Releases if absent and syncs bridge scripts."
+    description = "Auto-downloads the pinned ARM64 runtime payload from GitHub Releases if absent."
     inputs.property("embeddedPayloadPath", embeddedPayload.absolutePath)
     inputs.property("defaultPayloadUrl", defaultPayloadUrl)
     inputs.property("defaultPayloadSha256", defaultPayloadSha256)
-    inputs.files(runtimeSources)
     doLast {
         val assets = embeddedPayload.resolve("assets/narutama-embedded")
-        val native = embeddedPayload.resolve("jniLibs/arm64-v8a")
         val archive = assets.resolve("payload.zip")
 
         if (!archive.isFile || archive.length() == 0L) {
@@ -124,84 +120,13 @@ val prepareEmbeddedRuntimePayload by tasks.registering {
                 tempZip.delete()
             }
         }
-
-        // Auto-sync devkitd.py & openai_agent.py into payload.zip whenever bridge sources change
-        if (archive.isFile) {
-            val outdated = ZipFile(archive).use { zip ->
-                runtimeSources.filter { source ->
-                    val entry = zip.getEntry(source.name)
-                    entry == null || zip.getInputStream(entry).use { !it.readBytes().contentEquals(source.readBytes()) }
-                }
-            }
-            if (outdated.isNotEmpty()) {
-                logger.lifecycle("Syncing updated bridge scripts into payload.zip: ${outdated.joinToString { it.name }}")
-                val updatedMap = runtimeSources.associate { it.name to it.readBytes() }
-                val tmpZip = File(archive.parentFile, "payload.zip.sync")
-                ZipFile(archive).use { zin ->
-                    ZipOutputStream(FileOutputStream(tmpZip).buffered()).use { zout ->
-                        val seen = mutableSetOf<String>()
-                        val entries = zin.entries()
-                        while (entries.hasMoreElements()) {
-                            val e = entries.nextElement()
-                            if (e.name in updatedMap) {
-                                zout.putNextEntry(ZipEntry(e.name))
-                                zout.write(updatedMap.getValue(e.name))
-                                zout.closeEntry()
-                                seen.add(e.name)
-                            } else {
-                                val copyEntry = ZipEntry(e.name).apply {
-                                    if (e.method == ZipEntry.STORED) {
-                                        method = ZipEntry.STORED
-                                        size = e.size
-                                        compressedSize = e.compressedSize
-                                        crc = e.crc
-                                    }
-                                }
-                                zout.putNextEntry(copyEntry)
-                                if (!e.isDirectory) zin.getInputStream(e).use { it.copyTo(zout) }
-                                zout.closeEntry()
-                            }
-                        }
-                        updatedMap.forEach { (name, bytes) ->
-                            if (name !in seen) {
-                                zout.putNextEntry(ZipEntry(name))
-                                zout.write(bytes)
-                                zout.closeEntry()
-                            }
-                        }
-                    }
-                }
-                check(tmpZip.renameTo(archive) || (archive.delete() && tmpZip.renameTo(archive))) {
-                    "Could not replace payload.zip with synced bridge scripts."
-                }
-                val digest = MessageDigest.getInstance("SHA-256")
-                val versionInputs = listOf(archive, assets.resolve("native.tsv")) +
-                    (native.listFiles { f -> f.isFile && f.name.endsWith(".so") }?.sortedBy { it.name }.orEmpty())
-                versionInputs.forEach { f ->
-                    if (f.isFile) {
-                        val fileDigest = MessageDigest.getInstance("SHA-256")
-                        f.inputStream().use { input ->
-                            val buf = ByteArray(65536)
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n < 0) break
-                                fileDigest.update(buf, 0, n)
-                            }
-                        }
-                        digest.update(fileDigest.digest())
-                    }
-                }
-                assets.resolve("version").writeText(digest.digest().joinToString("") { "%02x".format(it) })
-            }
-        }
     }
 }
 
 val verifyEmbeddedRuntimePayload by tasks.registering {
     dependsOn(prepareEmbeddedRuntimePayload)
-    description = "Checks the ARM64 runtime used by the installable Narutama APK."
+    description = "Checks the pure-Kotlin ARM64 runtime payload used by the installable Narutama APK."
     inputs.property("embeddedPayloadPath", embeddedPayload.absolutePath)
-    inputs.files(runtimeSources)
     doLast {
         val payload = embeddedPayload
         val assets = payload.resolve("assets/narutama-embedded")
@@ -210,7 +135,7 @@ val verifyEmbeddedRuntimePayload by tasks.registering {
         val mappings = assets.resolve("native.tsv")
         val missing = listOf(
             archive, mappings, assets.resolve("version"),
-            native.resolve("libnarutama_python.so"), native.resolve("libnarutama_jvm_runner.so"),
+            native.resolve("libnarutama_jvm_runner.so"),
             native.resolve("libnarutama_aapt2.so")
         ).filterNot { it.isFile && it.length() > 0 }
         check(missing.isEmpty()) {
@@ -221,15 +146,9 @@ val verifyEmbeddedRuntimePayload by tasks.registering {
         }.distinct()
         check(unmapped.isEmpty()) { "ARM64 runtime is missing native files: ${unmapped.joinToString()}." }
         ZipFile(archive).use { zip ->
-            val required = runtimeSources.map { it.name } + listOf("jdk/release", "sdk/platforms/android-36/android.jar")
+            val required = listOf("jdk/release", "sdk/platforms/android-36/android.jar")
             val absent = required.filter { zip.getEntry(it)?.isDirectory != false }
             check(absent.isEmpty()) { "ARM64 runtime archive is missing: ${absent.joinToString()}." }
-            val outdated = runtimeSources.filter { source ->
-                zip.getInputStream(zip.getEntry(source.name)).use { !it.readBytes().contentEquals(source.readBytes()) }
-            }
-            check(outdated.isEmpty()) {
-                "ARM64 runtime contains outdated ${outdated.joinToString { it.name }}. Re-run runtime/standalone/package_dev_payload.py."
-            }
         }
     }
 }
@@ -327,6 +246,7 @@ dependencies {
     androidTestImplementation(composeBom)
 
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)

@@ -2,6 +2,7 @@ package id.narutama.devkit.core.terminal
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,14 +14,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -37,14 +35,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -53,22 +50,27 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import id.narutama.devkit.core.designsystem.ForgeHapticType
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.copyPlainText
+import id.narutama.devkit.core.designsystem.LocalHapticsEnabled
+import id.narutama.devkit.core.designsystem.NarutamaHaptics
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import java.net.URI
 import java.nio.ByteBuffer
@@ -80,7 +82,11 @@ data class VtCell(
     val fgArgb: Long = DEFAULT_FG,
     val bgArgb: Long = DEFAULT_BG,
     val bold: Boolean = false,
+    val dim: Boolean = false,
+    val italic: Boolean = false,
     val underline: Boolean = false,
+    val inverse: Boolean = false,
+    val strikethrough: Boolean = false,
     val link: String? = null
 ) {
     companion object {
@@ -177,8 +183,17 @@ class VtAnsiTerminalBuffer(
     var applicationCursorKeys: Boolean = false
         private set
 
+    var bracketedPasteMode: Boolean = false
+        private set
+
+    var synchronizedOutputActive: Boolean = false
+        private set
+
     var blockedOsc52Count: Int = 0
         private set
+
+    private var syncHeldSnapshot: List<AnnotatedString>? = null
+    private var syncStartedAtMs: Long = 0L
 
     private var scrollTop: Int = 0
     private var scrollBottom: Int = this.rows - 1
@@ -202,7 +217,11 @@ class VtAnsiTerminalBuffer(
     private var curFg = VtCell.DEFAULT_FG
     private var curBg = VtCell.DEFAULT_BG
     private var curBold = false
+    private var curDim = false
+    private var curItalic = false
     private var curUnderline = false
+    private var curInverse = false
+    private var curStrikethrough = false
 
     // Stateful UTF-8 decoder retaining trailing incomplete bytes across feedBytes() calls
     private val utf8Decoder = Charsets.UTF_8.newDecoder()
@@ -378,7 +397,11 @@ class VtAnsiTerminalBuffer(
             fgArgb = curFg,
             bgArgb = curBg,
             bold = curBold,
+            dim = curDim,
+            italic = curItalic,
             underline = curUnderline,
+            inverse = curInverse,
+            strikethrough = curStrikethrough,
             link = activeLink
         )
         cursorCol++
@@ -452,6 +475,20 @@ class VtAnsiTerminalBuffer(
                     1 -> {
                         if (finalByte == 'h') applicationCursorKeys = true
                         else if (finalByte == 'l') applicationCursorKeys = false
+                    }
+                    2004 -> {
+                        if (finalByte == 'h') bracketedPasteMode = true
+                        else if (finalByte == 'l') bracketedPasteMode = false
+                    }
+                    2026 -> {
+                        if (finalByte == 'h' && !synchronizedOutputActive) {
+                            syncHeldSnapshot = buildSnapshotAnnotatedLines()
+                            syncStartedAtMs = System.currentTimeMillis()
+                            synchronizedOutputActive = true
+                        } else if (finalByte == 'l') {
+                            synchronizedOutputActive = false
+                            syncHeldSnapshot = null
+                        }
                     }
                     1049, 47, 1047 -> {
                         if (finalByte == 'h' && !inAlternateScreen) {
@@ -568,7 +605,7 @@ class VtAnsiTerminalBuffer(
         when (mode) {
             0 -> {
                 for (c in cursorCol until cols) primaryGrid[cursorRow][c] = VtCell()
-                for (r in (cursorRow + 1) until rows) primaryGrid[r] = Array(cols) { VtCell() }
+                for (r in cursorRow + 1 until rows) primaryGrid[r] = Array(cols) { VtCell() }
                 wrappedWidths.fill(0, cursorRow, rows)
             }
             1 -> {
@@ -597,7 +634,11 @@ class VtAnsiTerminalBuffer(
         curFg = VtCell.DEFAULT_FG
         curBg = VtCell.DEFAULT_BG
         curBold = false
+        curDim = false
+        curItalic = false
         curUnderline = false
+        curInverse = false
+        curStrikethrough = false
     }
 
     private fun applySgr(codes: List<Int>) {
@@ -606,9 +647,19 @@ class VtAnsiTerminalBuffer(
             when (val code = codes[i]) {
                 0 -> resetAttributes()
                 1 -> curBold = true
+                2 -> curDim = true
+                3 -> curItalic = true
                 4 -> curUnderline = true
-                22 -> curBold = false
+                7 -> curInverse = true
+                9 -> curStrikethrough = true
+                22 -> {
+                    curBold = false
+                    curDim = false
+                }
+                23 -> curItalic = false
                 24 -> curUnderline = false
+                27 -> curInverse = false
+                29 -> curStrikethrough = false
                 in 30..37 -> curFg = ansi16Color(code - 30, bright = curBold)
                 39 -> curFg = VtCell.DEFAULT_FG
                 in 40..47 -> curBg = ansi16Color(code - 40, bright = false)
@@ -667,9 +718,9 @@ class VtAnsiTerminalBuffer(
         if (idx < 16) return ansi16Color(idx - 8, true)
         if (idx < 232) {
             val cube = idx - 16
-            val r = (cube / 36) * 51
-            val g = ((cube % 36) / 6) * 51
-            val b = (cube % 6) * 51
+            val r = cube / 36 * 51
+            val g = cube % 36 / 6 * 51
+            val b = cube % 6 * 51
             return (0xFFL shl 24) or (r.toLong() shl 16) or (g.toLong() shl 8) or b.toLong()
         }
         val gray = 8 + (idx - 232) * 10
@@ -678,6 +729,19 @@ class VtAnsiTerminalBuffer(
 
     @Synchronized
     fun snapshotAnnotatedLines(): List<AnnotatedString> {
+        if (synchronizedOutputActive) {
+            val held = syncHeldSnapshot
+            if (held != null && (System.currentTimeMillis() - syncStartedAtMs) < 100L) {
+                return held
+            }
+            // Safety watchdog flush after 100ms so stalled TUIs never freeze UI
+            synchronizedOutputActive = false
+            syncHeldSnapshot = null
+        }
+        return buildSnapshotAnnotatedLines()
+    }
+
+    private fun buildSnapshotAnnotatedLines(): List<AnnotatedString> {
         val combinedRows = mutableListOf<TerminalRow>()
         if (!inAlternateScreen) {
             combinedRows.addAll(scrollback)
@@ -713,12 +777,27 @@ class VtAnsiTerminalBuffer(
                         linkStart = start
                     }
                     append(if (isCursorCell && cell.ch == ' ') '▋' else cell.ch)
+                    val rawFg = if (isCursorCell && cell.ch == ' ') Color(0xFF38BDF8) else Color(cell.fgArgb)
+                    val rawBg = if (cell.bgArgb != 0L) Color(cell.bgArgb) else Color.Unspecified
+                    val resolvedFg = when {
+                        cell.inverse -> if (rawBg != Color.Unspecified) rawBg else Color(0xFF070A0F)
+                        cell.dim -> rawFg.copy(alpha = 0.62f)
+                        else -> rawFg
+                    }
+                    val resolvedBg = if (cell.inverse) rawFg else rawBg
+                    val decoration = when {
+                        cell.underline && cell.strikethrough -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))
+                        cell.underline -> TextDecoration.Underline
+                        cell.strikethrough -> TextDecoration.LineThrough
+                        else -> TextDecoration.None
+                    }
                     addStyle(
                         SpanStyle(
-                            color = if (isCursorCell && cell.ch == ' ') Color(0xFF38BDF8) else Color(cell.fgArgb),
-                            background = if (cell.bgArgb != 0L) Color(cell.bgArgb) else Color.Unspecified,
+                            color = resolvedFg,
+                            background = resolvedBg,
                             fontWeight = if (cell.bold) FontWeight.Bold else FontWeight.Normal,
-                            textDecoration = if (cell.underline) TextDecoration.Underline else TextDecoration.None
+                            fontStyle = if (cell.italic) FontStyle.Italic else FontStyle.Normal,
+                            textDecoration = decoration
                         ),
                         start,
                         start + 1
@@ -733,6 +812,18 @@ class VtAnsiTerminalBuffer(
     @Synchronized
     fun plainTextTranscript(): String =
         snapshotAnnotatedLines().joinToString("\n") { it.text }
+}
+
+private enum class ModifierKeyState {
+    OFF,
+    LATCHED,
+    LOCKED;
+
+    fun next(): ModifierKeyState = when (this) {
+        OFF -> LATCHED
+        LATCHED -> LOCKED
+        LOCKED -> OFF
+    }
 }
 
 private data class AccessoryKey(val label: String, val payload: ByteArray)
@@ -758,16 +849,28 @@ private val TerminalSpecialKeys = listOf(
 @Composable
 fun NarutamaTerminalView(
     lines: List<AnnotatedString>,
+    modifier: Modifier = Modifier,
     fontSizeSp: Int = 12,
     showAccessoryBar: Boolean = true,
     onSendBytes: (ByteArray) -> Unit,
     onResizeGrid: (cols: Int, rows: Int) -> Unit,
-    modifier: Modifier = Modifier
+    onOpenFileReference: ((rawPath: String, line: Int, column: Int) -> Unit)? = null
 ) {
     val forge = LocalForgeColors.current
+    val view = LocalView.current
+    val hapticsEnabled = LocalHapticsEnabled.current
     val density = LocalDensity.current
-    val listState = rememberLazyListState()
-    val clipboard = LocalClipboardManager.current
+    var isAtBottom by remember { mutableStateOf(true) }
+    var scrollToBottomSignal by remember { mutableIntStateOf(0) }
+    var activeFontSizeSp by remember(fontSizeSp) { mutableFloatStateOf(fontSizeSp.toFloat()) }
+    var zoomFeedback by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(zoomFeedback) {
+        if (zoomFeedback != null) {
+            delay(1100)
+            zoomFeedback = null
+        }
+    }
+    val clipboard = LocalClipboard.current.nativeClipboard
     val uriHandler = LocalUriHandler.current
     val recentLink = remember(lines) {
         val urls = lines.takeLast(40).asReversed().flatMap { line ->
@@ -785,6 +888,12 @@ fun NarutamaTerminalView(
             DeviceAuthCodeRegex.findAll(recentText).lastOrNull()?.groupValues?.getOrNull(1)
         } else null
     }
+    val recentFileRef = remember(lines, onOpenFileReference) {
+        if (onOpenFileReference == null) null
+        else lines.takeLast(30).asReversed().firstNotNullOfOrNull { line ->
+            TerminalFileReferenceMatcher.findAll(line.text).lastOrNull()
+        }
+    }
     var linkOpenFailed by remember(recentLink) { mutableStateOf(false) }
     var copiedFeedback by remember { mutableStateOf<String?>(null) }
 
@@ -796,12 +905,12 @@ fun NarutamaTerminalView(
     }
 
     var inputCommand by remember { mutableStateOf("") }
-    var ctrlLatched by remember { mutableStateOf(false) }
+    var ctrlState by remember { mutableStateOf(ModifierKeyState.OFF) }
+    var altState by remember { mutableStateOf(ModifierKeyState.OFF) }
     var directKeyMode by remember { mutableStateOf(false) }
     var pendingMultilinePaste by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
     val triggerPaste = {
-        val clip = clipboard.getText()?.text.orEmpty()
+        val clip = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString().orEmpty()
         if (clip.isNotEmpty()) {
             if (clip.contains('\n') || clip.contains('\r')) {
                 pendingMultilinePaste = clip
@@ -812,22 +921,9 @@ fun NarutamaTerminalView(
             }
         }
     }
-    val isAtBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total == 0 || lastVisible >= total - 3
-        }
-    }
     val submitInput = {
         onSendBytes((inputCommand + "\r").toByteArray(Charsets.UTF_8))
         inputCommand = ""
-    }
-
-    LaunchedEffect(lines.size) {
-        if (lines.isNotEmpty() && isAtBottom) {
-            listState.scrollToItem(lines.lastIndex)
-        }
     }
 
     // Multiline paste warning dialog (architecture.md §11.2)
@@ -876,41 +972,56 @@ fun NarutamaTerminalView(
             .fillMaxSize()
             .background(Color(0xFF070A0F))
     ) {
-        // VT100/ANSI Viewport with Smart Auto-Scroll
+        // VT100/ANSI Fixed-Metric Canvas Cell-Grid Viewport (UX-03b, MUX-03, MUX-06)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-            SelectionContainer(modifier = Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
-                    contentPadding = PaddingValues(12.dp),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .onSizeChanged { size ->
-                            if (size.width > 0 && size.height > 0) {
-                                val approxCharWidthPx = with(density) { (fontSizeSp * 0.62f).sp.toPx() }.coerceAtLeast(6f)
-                                val approxLineHeightPx = with(density) { (fontSizeSp + 6).sp.toPx() }.coerceAtLeast(12f)
-                                val cols = (size.width / approxCharWidthPx).toInt().coerceIn(40, 240)
-                                val rows = (size.height / approxLineHeightPx).toInt().coerceIn(12, 100)
-                                onResizeGrid(cols, rows)
-                            }
-                        }
-                ) {
-                    items(lines.size) { idx ->
-                        Text(
-                            text = lines[idx],
-                            fontFamily = NarutamaMonoFont,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp + 5).sp
-                        )
+            TerminalCanvasGridViewport(
+                lines = lines,
+                fontSizeSp = activeFontSizeSp,
+                scrollToBottomSignal = scrollToBottomSignal,
+                onAtBottomChanged = { isAtBottom = it },
+                onPinchZoom = { zoom ->
+                    val updated = (activeFontSizeSp * zoom).coerceIn(9f, 22f)
+                    if (kotlin.math.abs(updated - activeFontSizeSp) >= 0.35f) {
+                        activeFontSizeSp = updated
+                        zoomFeedback = "${updated.toInt()} sp"
                     }
+                },
+                onResizeGrid = onResizeGrid,
+                onUrlClick = { url ->
+                    linkOpenFailed = runCatching { uriHandler.openUri(url) }.isFailure
+                },
+                onFileReferenceClick = onOpenFileReference?.let { callback ->
+                    { ref ->
+                        NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                        callback(ref.rawPath, ref.line, ref.column)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+            zoomFeedback?.let { label ->
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = forge.elevatedCardBg,
+                    border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = forge.cyanFocus,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
                 }
             }
             if (!isAtBottom && lines.isNotEmpty()) {
                 Surface(
-                    onClick = { scope.launch { listState.animateScrollToItem(lines.lastIndex) } },
+                    onClick = { scrollToBottomSignal++ },
                     shape = RoundedCornerShape(999.dp),
                     color = forge.cyanBg,
                     border = BorderStroke(1.dp, forge.cyanFocus),
@@ -989,7 +1100,7 @@ fun NarutamaTerminalView(
                             onClick = {
                                 val text = lines.joinToString("\n") { it.text }.trimEnd()
                                 if (text.isNotEmpty()) {
-                                    clipboard.setText(AnnotatedString(text))
+                                    clipboard.copyPlainText(text)
                                     copiedFeedback = "Terminal output copied"
                                 }
                             },
@@ -1016,17 +1127,105 @@ fun NarutamaTerminalView(
                     }
 
                     item {
+                        val isActive = ctrlState != ModifierKeyState.OFF
+                        val isLocked = ctrlState == ModifierKeyState.LOCKED
                         Surface(
-                            onClick = { ctrlLatched = !ctrlLatched },
+                            onClick = {
+                                ctrlState = ctrlState.next()
+                                NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                            },
                             shape = RoundedCornerShape(6.dp),
-                            color = if (ctrlLatched) forge.cyanFocus else forge.elevatedCardBg,
-                            border = BorderStroke(1.dp, if (ctrlLatched) forge.cyanFocus else forge.hairlineBorder)
+                            color = when {
+                                isLocked -> forge.cyanFocus
+                                isActive -> forge.cyanBg
+                                else -> forge.elevatedCardBg
+                            },
+                            border = BorderStroke(1.dp, if (isActive) forge.cyanFocus else forge.hairlineBorder)
                         ) {
                             Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
                                 Text(
-                                    text = "CTRL",
+                                    text = when (ctrlState) {
+                                        ModifierKeyState.OFF -> "CTRL"
+                                        ModifierKeyState.LATCHED -> "CTRL·"
+                                        ModifierKeyState.LOCKED -> "CTRL*"
+                                    },
                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
-                                    color = if (ctrlLatched) Color.Black else MaterialTheme.colorScheme.onSurface
+                                    color = when {
+                                        isLocked -> Color.Black
+                                        isActive -> forge.cyanFocus
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        val isActive = altState != ModifierKeyState.OFF
+                        val isLocked = altState == ModifierKeyState.LOCKED
+                        Surface(
+                            onClick = {
+                                altState = altState.next()
+                                NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            color = when {
+                                isLocked -> forge.violetGit
+                                isActive -> forge.violetBg
+                                else -> forge.elevatedCardBg
+                            },
+                            border = BorderStroke(1.dp, if (isActive) forge.violetGit else forge.hairlineBorder)
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                Text(
+                                    text = when (altState) {
+                                        ModifierKeyState.OFF -> "ALT"
+                                        ModifierKeyState.LATCHED -> "ALT·"
+                                        ModifierKeyState.LOCKED -> "ALT*"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = when {
+                                        isLocked -> Color.Black
+                                        isActive -> forge.violetGit
+                                        else -> MaterialTheme.colorScheme.onSurface
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        var scrubAccumPx by remember { mutableFloatStateOf(0f) }
+                        val stepPx = with(density) { 18.dp.toPx() }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = forge.elevatedCardBg,
+                            border = BorderStroke(1.dp, forge.hairlineBorder),
+                            modifier = Modifier.pointerInput(Unit) {
+                                detectHorizontalDragGestures(
+                                    onDragEnd = { scrubAccumPx = 0f },
+                                    onDragCancel = { scrubAccumPx = 0f }
+                                ) { change, dragAmount ->
+                                    change.consume()
+                                    scrubAccumPx += dragAmount
+                                    while (scrubAccumPx >= stepPx) {
+                                        onSendBytes("\u001B[C".toByteArray())
+                                        NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                                        scrubAccumPx -= stepPx
+                                    }
+                                    while (scrubAccumPx <= -stepPx) {
+                                        onSendBytes("\u001B[D".toByteArray())
+                                        NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                                        scrubAccumPx += stepPx
+                                    }
+                                }
+                            }
+                        ) {
+                            Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                                Text(
+                                    text = "◀ ╍ ▶",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                    color = forge.cyanFocus
                                 )
                             }
                         }
@@ -1034,7 +1233,10 @@ fun NarutamaTerminalView(
 
                     items(TerminalSpecialKeys) { key ->
                         Surface(
-                            onClick = { onSendBytes(key.payload) },
+                            onClick = {
+                                onSendBytes(key.payload)
+                                NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                            },
                             shape = RoundedCornerShape(6.dp),
                             color = forge.elevatedCardBg,
                             border = BorderStroke(1.dp, forge.hairlineBorder)
@@ -1052,7 +1254,7 @@ fun NarutamaTerminalView(
             }
         }
 
-        if (recentLink != null || recentDeviceCode != null || copiedFeedback != null) {
+        if (recentLink != null || recentDeviceCode != null || recentFileRef != null || copiedFeedback != null) {
             Surface(
                 color = forge.cyanBg,
                 border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.45f)),
@@ -1083,7 +1285,7 @@ fun NarutamaTerminalView(
                             }
                             OutlinedButton(
                                 onClick = {
-                                    clipboard.setText(AnnotatedString(recentLink))
+                                    clipboard.copyPlainText(recentLink)
                                     copiedFeedback = "Link copied"
                                 },
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
@@ -1106,16 +1308,36 @@ fun NarutamaTerminalView(
                             }
                         }
                     }
-                    if (recentDeviceCode != null || copiedFeedback != null) {
+                    if (recentDeviceCode != null || recentFileRef != null || copiedFeedback != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            if (recentFileRef != null && onOpenFileReference != null) {
+                                Surface(
+                                    onClick = {
+                                        NarutamaHaptics.perform(view, hapticsEnabled, ForgeHapticType.TICK)
+                                        onOpenFileReference(recentFileRef.rawPath, recentFileRef.line, recentFileRef.column)
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = forge.elevatedCardBg,
+                                    border = BorderStroke(1.dp, forge.cyanFocus.copy(alpha = 0.55f))
+                                ) {
+                                    Text(
+                                        text = "↗ ${recentFileRef.displayLabel}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
+                                        color = forge.cyanFocus,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
                             if (recentDeviceCode != null) {
                                 Surface(
                                     onClick = {
-                                        clipboard.setText(AnnotatedString(recentDeviceCode))
+                                        clipboard.copyPlainText(recentDeviceCode)
                                         copiedFeedback = "Device code $recentDeviceCode copied"
                                     },
                                     shape = RoundedCornerShape(6.dp),
@@ -1182,15 +1404,21 @@ fun NarutamaTerminalView(
                 OutlinedTextField(
                     value = inputCommand,
                     onValueChange = { next ->
-                        if (ctrlLatched && next.length == 1) {
+                        if (ctrlState != ModifierKeyState.OFF && next.length == 1) {
                             val ch = next[0].uppercaseChar()
                             if (ch in 'A'..'Z') {
                                 val ctrlByte = (ch.code - 64).toByte()
                                 onSendBytes(byteArrayOf(ctrlByte))
-                                ctrlLatched = false
+                                if (ctrlState == ModifierKeyState.LATCHED) ctrlState = ModifierKeyState.OFF
                                 inputCommand = ""
                                 return@OutlinedTextField
                             }
+                        }
+                        if (altState != ModifierKeyState.OFF && next.length == 1) {
+                            onSendBytes("\u001B${next[0]}".toByteArray(Charsets.UTF_8))
+                            if (altState == ModifierKeyState.LATCHED) altState = ModifierKeyState.OFF
+                            inputCommand = ""
+                            return@OutlinedTextField
                         }
                         if (directKeyMode) {
                             if (next.isNotEmpty()) {
@@ -1206,7 +1434,10 @@ fun NarutamaTerminalView(
                     placeholder = {
                         Text(
                             when {
-                                ctrlLatched -> "Press letter for CTRL+<key>..."
+                                ctrlState == ModifierKeyState.LOCKED -> "CTRL locked — press letter..."
+                                ctrlState == ModifierKeyState.LATCHED -> "Press letter for CTRL+<key>..."
+                                altState == ModifierKeyState.LOCKED -> "ALT locked — press key..."
+                                altState == ModifierKeyState.LATCHED -> "Press key for ALT+<key>..."
                                 directKeyMode -> "Direct TUI keystroke mode..."
                                 else -> "Send prompt or shell command..."
                             },

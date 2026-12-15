@@ -10,8 +10,10 @@ import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.FileRevision
 import id.narutama.devkit.core.model.FileSnapshot
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
+import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.InstalledComponent
 import id.narutama.devkit.core.model.JobEvent
@@ -83,7 +85,8 @@ interface RuntimeBackend {
         httpsUrl: String,
         profileId: String,
         branch: String? = null,
-        accessToken: String? = null
+        accessToken: String? = null,
+        shallow: Boolean = true
     ): Project
     suspend fun registerImportedFolder(projectId: String, folderName: String): Project =
         error("Folder import requires the built-in runtime.")
@@ -126,6 +129,16 @@ interface RuntimeBackend {
     suspend fun gitLog(projectId: String, limit: Int = 25): List<GitCommitSummary> = emptyList()
     suspend fun gitPull(projectId: String): GitStatus = gitStatus(projectId)
     suspend fun gitPush(projectId: String): GitStatus = gitStatus(projectId)
+    suspend fun gitCreateCheckpoint(projectId: String, label: String): GitCheckpoint? = null
+    suspend fun gitListCheckpoints(projectId: String): List<GitCheckpoint> = emptyList()
+    suspend fun gitCreateRecoveryBranch(projectId: String, refName: String): String =
+        throw UnsupportedOperationException("Checkpoint recovery is unavailable in this runtime.")
+    suspend fun gitApplyHunk(projectId: String, patch: String, stageOnly: Boolean, reverse: Boolean): GitStatus = gitStatus(projectId)
+    suspend fun gitListStashes(projectId: String): List<GitStashEntry> = emptyList()
+    suspend fun gitStashSave(projectId: String, message: String = ""): GitStatus = gitStatus(projectId)
+    suspend fun gitStashPop(projectId: String): GitStatus = gitStatus(projectId)
+    suspend fun gitUnshallow(projectId: String): GitStatus = gitStatus(projectId)
+    suspend fun gitResolveConflict(projectId: String, relativePath: String, keepOurs: Boolean): GitStatus = gitStatus(projectId)
 
     // Managed Gradle Build & Artifacts
     suspend fun projectBuildModel(projectId: String): ProjectBuildModel? = null

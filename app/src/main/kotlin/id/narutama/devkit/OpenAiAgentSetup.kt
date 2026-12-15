@@ -3,12 +3,14 @@ package id.narutama.devkit
 import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -87,12 +89,30 @@ internal fun OpenAiAgentSetupDialog(
     var apiKey by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = { if (!setup.saving) onDismiss() },
-        title = { Text("OpenAI-compatible Agent") },
+        title = { Text("Streaming API Coding Agent") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        Triple("OpenAI", "https://api.openai.com/v1", "gpt-4.1-mini"),
+                        Triple("Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+                        Triple("Anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4-20250514"),
+                        Triple("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4"),
+                        Triple("Ollama", "http://127.0.0.1:11434/v1", "qwen2.5-coder:7b")
+                    ).forEach { (label, presetUrl, presetModel) ->
+                        FilterChip(
+                            selected = baseUrl.trim().trimEnd('/') == presetUrl,
+                            onClick = {
+                                baseUrl = presetUrl
+                                if (model.isBlank() || model == setup.model) model = presetModel
+                            },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },

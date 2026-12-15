@@ -6,7 +6,9 @@
 /build/
 /app/build/
 /core/*/build/
+/core/*/bin/
 /feature/*/build/
+*.hprof
 local.properties
 .idea/
 *.iml

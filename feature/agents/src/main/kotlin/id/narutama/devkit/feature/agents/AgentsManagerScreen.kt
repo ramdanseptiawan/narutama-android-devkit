@@ -21,6 +21,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -47,10 +48,14 @@ import id.narutama.devkit.core.model.InstallerState
 fun AgentsManagerScreen(
     agents: List<AgentAdapterInfo>,
     activeProjectName: String?,
+    modifier: Modifier = Modifier,
+    mcpServerEnabled: Boolean = false,
+    mcpEndpointUrl: String = "",
+    onToggleMcpServer: (Boolean) -> Unit = {},
+    companionAgentPackSummary: String? = null,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onConfigureOpenAiAgent: () -> Unit,
     onLaunchAgentPty: (AgentId) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     val forge = LocalForgeColors.current
 
@@ -83,6 +88,59 @@ fun AgentsManagerScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = forge.mutedText
                     )
+                }
+
+                // Local MCP / ACP Workspace Server Card (prd.md IDE-07)
+                ForgeCard(accentBorder = if (mcpServerEnabled) forge.cyanFocus.copy(alpha = 0.55f) else forge.hairlineBorder) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Local MCP / ACP Workspace Broker", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (mcpServerEnabled && mcpEndpointUrl.isNotBlank()) {
+                                    "Active on $mcpEndpointUrl (256-bit ephemeral bearer token)"
+                                } else {
+                                    "Opt-in loopback MCP server exposing redacted build diagnostics, logcat, and Git checkpoints to PTY agents."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (mcpServerEnabled) forge.cyanFocus else forge.mutedText
+                            )
+                        }
+                        Switch(
+                            checked = mcpServerEnabled,
+                            onCheckedChange = onToggleMcpServer
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "narutama.get_project_model",
+                            "narutama.get_build_diagnostics",
+                            "narutama.get_logcat_errors",
+                            "narutama.create_checkpoint"
+                        ).forEach { toolName ->
+                            StatusPill(
+                                label = toolName,
+                                fgColor = if (mcpServerEnabled) forge.emeraldVerified else forge.mutedText,
+                                bgColor = if (mcpServerEnabled) forge.emeraldBg else forge.elevatedCardBg,
+                                showDot = false
+                            )
+                        }
+                    }
+                }
+
+                if (!companionAgentPackSummary.isNullOrBlank()) {
+                    ForgeCard(accentBorder = forge.emeraldVerified.copy(alpha = 0.45f)) {
+                        Text("Signed Companion Agent Pack", style = MaterialTheme.typography.titleSmall, color = forge.emeraldVerified)
+                        Spacer(Modifier.height(4.dp))
+                        Text(companionAgentPackSummary, style = MaterialTheme.typography.bodySmall, color = forge.mutedText)
+                    }
                 }
             }
         }

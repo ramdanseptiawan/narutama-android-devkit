@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
+import androidx.core.content.edit
 import id.narutama.devkit.core.model.Project
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -47,9 +48,10 @@ internal class ProjectStorage(private val context: Context, private val containe
             } catch (_: IOException) {
                 container.runtimeBackend.registerImportedFolder(projectId, name)
             }
-            folders.edit().putString("source:$tree", project.id).apply {
+            folders.edit {
+                putString("source:$tree", project.id)
                 if (writable) putString(project.id, tree.toString())
-            }.apply()
+            }
             project
         } finally {
             staging.deleteRecursively()
@@ -174,7 +176,7 @@ internal class ProjectStorage(private val context: Context, private val containe
             staged.outputStream().use { container.exportAndInstaller.exportProjectZipToStream(workspaceRoot(project), it) }
             val name = project.displayName.replace(Regex("[^A-Za-z0-9._-]"), "-").trim('-', '.')
             writeFile(tree, "${name.ifEmpty { "project" }}.zip", "application/zip", staged)
-            folders.edit().putString(project.id, tree.toString()).apply()
+            folders.edit { putString(project.id, tree.toString()) }
         } finally {
             staged.delete()
         }

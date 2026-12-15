@@ -1,22 +1,31 @@
 package id.narutama.devkit.core.common
 
+import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.BuildDiagnostic
 import id.narutama.devkit.core.model.BuildErrorCategory
 import id.narutama.devkit.core.model.DevKitException
+import java.io.File
 import java.security.MessageDigest
 
 object Sha256Hasher {
-    fun sha256Hex(bytes: ByteArray): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-        return buildString(digest.size * 2) {
-            for (b in digest) {
-                append(((b.toInt() ushr 4) and 0xF).toString(16))
-                append((b.toInt() and 0xF).toString(16))
-            }
-        }
+    fun sha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+
+    fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.forEachBlock(64 * 1024) { bytes, count -> digest.update(bytes, 0, count) }
+        return digest.digest().toHexString()
     }
 
     fun sha256Hex(text: String): String = sha256Hex(text.toByteArray(Charsets.UTF_8))
+}
+
+fun verifyStagedApk(file: File, artifact: Artifact) {
+    if (!artifact.isDirectlyInstallable || !artifact.signatureVerified) {
+        throw DevKitException.SecurityViolationException("Only signature-verified APKs can be installed.")
+    }
+    if (file.length() != artifact.sizeBytes || !Sha256Hasher.sha256Hex(file).equals(artifact.sha256, ignoreCase = true)) {
+        throw DevKitException.SecurityViolationException("The APK changed after verification. Build it again.")
+    }
 }
 
 /**

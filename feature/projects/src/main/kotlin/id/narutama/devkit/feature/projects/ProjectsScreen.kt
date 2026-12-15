@@ -53,11 +53,13 @@ import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.copyPlainText
 import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.designsystem.TelemetryStatusBar
 import id.narutama.devkit.core.designsystem.TrustBadge
+import id.narutama.devkit.core.model.Artifact
 import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectTemplate
@@ -67,6 +69,8 @@ import id.narutama.devkit.core.model.TrustState
 @Composable
 fun ProjectsScreen(
     projects: List<Project>,
+    modifier: Modifier = Modifier,
+    recentArtifacts: List<Artifact> = emptyList(),
     errorBanner: String?,
     cloneInProgress: Boolean,
     cloneError: String?,
@@ -75,7 +79,9 @@ fun ProjectsScreen(
     lowResourceMode: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onCreateTemplate: (displayName: String, packageName: String, template: ProjectTemplate) -> Unit,
-    onCloneHttps: (displayName: String, httpsUrl: String, branch: String?, accessToken: String?) -> Unit,
+    onCloneHttps: (displayName: String, httpsUrl: String, branch: String?, accessToken: String?, shallow: Boolean) -> Unit,
+    sshPublicKey: String? = null,
+    onEnsureSshKey: () -> Unit = {},
     onResetCloneError: () -> Unit,
     onExportSanitizedZipClick: (Project) -> Unit,
     onChooseProjectFolder: (Project) -> Unit,
@@ -83,12 +89,12 @@ fun ProjectsScreen(
     onImportProjectZip: () -> Unit = {},
     onOpenWorkspace: (Project) -> Unit,
     onQuickBuildProject: (Project) -> Unit = {},
+    onInstallRecentArtifact: (Artifact) -> Unit = {},
     onRenameProject: (Project, String) -> Unit = { _, _ -> },
     onToggleTrust: (Project, TrustState) -> Unit,
     onDeleteProject: (Project, Boolean) -> Unit,
     onOpenEnvironmentClick: () -> Unit = {},
-    onEnableLowResourceMode: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onEnableLowResourceMode: () -> Unit = {}
 ) {
     val forge = LocalForgeColors.current
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -112,6 +118,8 @@ fun ProjectsScreen(
         CloneHttpsDialog(
             inProgress = cloneInProgress,
             error = cloneError,
+            sshPublicKey = sshPublicKey,
+            onEnsureSshKey = onEnsureSshKey,
             onDismiss = {
                 showCloneDialog = false
                 onResetCloneError()
@@ -335,6 +343,46 @@ fun ProjectsScreen(
                         Icon(NarutamaIcons.ImportZip, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(5.dp))
                         Text("ZIP", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+
+                // Consolidated Studio Hub: Recent Verified Artifacts strip (UX-02)
+                if (recentArtifacts.isNotEmpty()) {
+                    val latest = recentArtifacts.first()
+                    Surface(
+                        color = forge.emeraldBg,
+                        border = BorderStroke(1.dp, forge.emeraldVerified.copy(alpha = 0.4f)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Latest Verified Artifact",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = forge.emeraldVerified
+                                )
+                                Text(
+                                    text = "${latest.fileName} · ${String.format(java.util.Locale.getDefault(), "%.1f", latest.sizeBytes / (1024.0 * 1024.0))} MiB",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (latest.type.equals("APK", ignoreCase = true)) {
+                                FilledTonalButton(
+                                    onClick = { onInstallRecentArtifact(latest) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
+                                ) {
+                                    Text("Install APK", maxLines = 1)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -664,14 +712,30 @@ private fun CreateTemplateDialog(
 private fun CloneHttpsDialog(
     inProgress: Boolean,
     error: String?,
+    sshPublicKey: String? = null,
+    onEnsureSshKey: () -> Unit = {},
     onDismiss: () -> Unit,
-    onConfirm: (String, String, String?, String?) -> Unit
+    onConfirm: (String, String, String?, String?, Boolean) -> Unit
 ) {
     var displayName by rememberSaveable { mutableStateOf("") }
-    var httpsUrl by rememberSaveable { mutableStateOf("") }
+    var repoUrl by rememberSaveable { mutableStateOf("") }
     var branch by rememberSaveable { mutableStateOf("") }
-    val urlValidation = remember(httpsUrl) { SafePathValidator.validateHttpsGitUrl(httpsUrl) }
-    val host = urlValidation.getOrNull()?.substringAfter("://")?.substringBefore('/')?.lowercase()
+    var shallowClone by rememberSaveable { mutableStateOf(true) }
+    val trimmedUrl = repoUrl.trim()
+    val isSshUrl = trimmedUrl.startsWith("git@") || trimmedUrl.startsWith("ssh://")
+    val urlValidation = remember(trimmedUrl, isSshUrl) {
+        if (isSshUrl) {
+            if (trimmedUrl.contains(':') && trimmedUrl.length >= 12) Result.success(trimmedUrl)
+            else Result.failure(IllegalArgumentException("Enter a valid SSH URL (e.g. git@github.com:org/repo.git)."))
+        } else {
+            SafePathValidator.validateHttpsGitUrl(trimmedUrl)
+        }
+    }
+    val host = if (isSshUrl) {
+        trimmedUrl.removePrefix("git@").removePrefix("ssh://").substringBefore(':').substringBefore('/').lowercase()
+    } else {
+        urlValidation.getOrNull()?.substringAfter("://")?.substringBefore('/')?.lowercase()
+    }
     var accessToken by remember(host) { mutableStateOf("") }
     val provider = when (host) {
         "gitlab.com" -> "GitLab"
@@ -679,29 +743,31 @@ private fun CloneHttpsDialog(
         else -> null
     }
     val loginUrl = when (host) {
-        "gitlab.com" -> "https://gitlab.com/-/user_settings/personal_access_tokens?name=Narutama&scopes=read_repository"
+        "gitlab.com" -> "https://gitlab.com/-/user_settings/personal_access_tokens?name=Narutama&scopes=read_repository,write_repository"
         "github.com" -> "https://github.com/settings/personal-access-tokens/new"
         else -> null
     }
     val uriHandler = LocalUriHandler.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboard.current.nativeClipboard
 
     AlertDialog(
         onDismissRequest = { if (!inProgress) onDismiss() },
-        title = { Text("Clone HTTPS Git Repository") },
+        title = { Text("Clone Git Repository (HTTPS / SSH)") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
-                    value = httpsUrl,
-                    onValueChange = { httpsUrl = it },
-                    label = { Text("HTTPS Repository URL") },
-                    isError = httpsUrl.isNotBlank() && urlValidation.isFailure,
+                    value = repoUrl,
+                    onValueChange = { repoUrl = it },
+                    label = { Text("HTTPS or SSH Repository URL") },
+                    placeholder = { Text("https://github.com/org/repo.git or git@github.com:org/repo.git") },
+                    isError = repoUrl.isNotBlank() && urlValidation.isFailure,
                     supportingText = {
                         Text(
-                            urlValidation.exceptionOrNull()?.message?.takeIf { httpsUrl.isNotBlank() }
-                                ?: "Opens as a read-only workspace."
+                            urlValidation.exceptionOrNull()?.message?.takeIf { repoUrl.isNotBlank() }
+                                ?: "Opens as a read-only workspace. PATs are encrypted in Android Keystore."
                         )
                     },
                     singleLine = true,
@@ -721,19 +787,52 @@ private fun CloneHttpsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                if (provider != null && loginUrl != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = shallowClone,
+                        onClick = { shallowClone = true },
+                        label = { Text("Shallow (--depth 1)") }
+                    )
+                    FilterChip(
+                        selected = !shallowClone,
+                        onClick = { shallowClone = false },
+                        label = { Text("Full History") }
+                    )
+                }
+                if (!isSshUrl && trimmedUrl.startsWith("https://")) {
                     OutlinedTextField(
                         value = accessToken,
                         onValueChange = { accessToken = it },
-                        label = { Text("$provider access token (optional)") },
+                        label = { Text("${provider ?: "HTTPS"} Personal Access Token (optional)") },
+                        supportingText = { Text("Stored in Keystore for git pull/push via GIT_ASKPASS (never in .git/config).") },
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    OutlinedButton(onClick = {
-                        uriHandler.openUri(loginUrl)
-                    }) { Text("Sign in to $provider") }
+                    if (provider != null && loginUrl != null) {
+                        OutlinedButton(onClick = {
+                            uriHandler.openUri(loginUrl)
+                        }) { Text("Create $provider PAT") }
+                    }
+                }
+                if (isSshUrl) {
+                    if (sshPublicKey.isNullOrBlank()) {
+                        OutlinedButton(onClick = onEnsureSshKey, modifier = Modifier.fillMaxWidth()) {
+                            Text("Generate Ed25519 SSH Key")
+                        }
+                    } else {
+                        Text(
+                            text = sshPublicKey,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = NarutamaMonoFont),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        OutlinedButton(
+                            onClick = { clipboard.copyPlainText(sshPublicKey) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Copy Ed25519 Public Key") }
+                    }
                 }
                 if (error != null) {
                     Text(error, color = MaterialTheme.colorScheme.error)
@@ -744,8 +843,13 @@ private fun CloneHttpsDialog(
             Button(
                 enabled = urlValidation.isSuccess && !inProgress,
                 onClick = {
-                    onConfirm(displayName, urlValidation.getOrThrow(), branch.trim().ifEmpty { null },
-                        accessToken.trim().takeIf { provider != null && it.isNotEmpty() })
+                    onConfirm(
+                        displayName,
+                        urlValidation.getOrThrow(),
+                        branch.trim().ifEmpty { null },
+                        accessToken.trim().takeIf { !isSshUrl && it.isNotEmpty() },
+                        shallowClone
+                    )
                 }
             ) {
                 Text(if (inProgress) "Cloning…" else "Clone Read-Only")

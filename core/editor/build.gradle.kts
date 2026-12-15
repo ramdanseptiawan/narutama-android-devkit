@@ -25,5 +25,7 @@ kotlin {
 dependencies {
     api(project(":core:model"))
     implementation(project(":core:designsystem"))
+    implementation(platform(libs.sora.editor.bom))
+    implementation(libs.sora.editor)
     testImplementation(libs.junit)
 }

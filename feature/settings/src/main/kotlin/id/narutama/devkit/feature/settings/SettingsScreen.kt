@@ -1,5 +1,8 @@
 package id.narutama.devkit.feature.settings
 
+import android.app.LocaleManager
+import android.os.Build
+import android.os.LocaleList
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -33,9 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.designsystem.ForgeCard
 import id.narutama.devkit.core.designsystem.LocalForgeColors
+import id.narutama.devkit.core.designsystem.R as DesignR
 import id.narutama.devkit.core.preferences.DevKitPreferences
 import id.narutama.devkit.core.preferences.DevKitThemeMode
 
@@ -44,6 +50,7 @@ fun SettingsScreen(
     preferences: DevKitPreferences,
     availableRamMiB: Long,
     buildJdkVersions: List<Int>,
+    modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onSelectTheme: (DevKitThemeMode) -> Unit,
     onUpdateEditor: (fontSizeSp: Int, tabSpaces: Int, wordWrap: Boolean) -> Unit,
@@ -54,10 +61,10 @@ fun SettingsScreen(
     onSelectGradleJdk: (Int?) -> Unit,
     onSetBuildOffline: (Boolean) -> Unit,
     onSetUseGradleDaemon: (Boolean) -> Unit = {},
+    onSetHapticsEnabled: (Boolean) -> Unit = {},
     onSetLocalAnalyticsOptIn: (Boolean) -> Unit,
     onExportDiagnostics: () -> Unit = {},
-    onClearAllCaches: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onClearAllCaches: () -> Unit = {}
 ) {
     val forge = LocalForgeColors.current
     var showClearCacheConfirm by remember { mutableStateOf(false) }
@@ -80,8 +87,9 @@ fun SettingsScreen(
             }
         }
 
-        // Appearance & Theme (Visual Swatch Cards)
+        // Appearance & Theme (Visual Swatch Cards) + Per-App Language (EN / ID)
         item {
+            val context = LocalContext.current
             ForgeCard {
                 Text("IDE Theme & Contrast", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(10.dp))
@@ -124,6 +132,41 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Text(stringResource(DesignR.string.settings_language_title), style = MaterialTheme.typography.labelLarge)
+                Text(
+                    stringResource(DesignR.string.settings_language_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = forge.mutedText
+                )
+                Spacer(Modifier.height(6.dp))
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    val currentTag = if (Build.VERSION.SDK_INT >= 33) {
+                        val lm = context.getSystemService(LocaleManager::class.java)
+                        lm?.applicationLocales?.toLanguageTags().orEmpty()
+                    } else ""
+                    listOf(
+                        "" to "System",
+                        "en" to "English",
+                        "id" to "Bahasa Indonesia"
+                    ).forEach { (tag, label) ->
+                        val isSelected = if (tag.isEmpty()) currentTag.isBlank() else currentTag.startsWith(tag)
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                if (Build.VERSION.SDK_INT >= 33) {
+                                    val lm = context.getSystemService(LocaleManager::class.java)
+                                    lm?.applicationLocales = if (tag.isEmpty()) {
+                                        LocaleList.getEmptyLocaleList()
+                                    } else {
+                                        LocaleList.forLanguageTags(tag)
+                                    }
+                                }
+                            },
+                            label = { Text(label) }
+                        )
                     }
                 }
             }
@@ -293,6 +336,24 @@ fun SettingsScreen(
                         onCheckedChange = { show ->
                             onUpdateTerminal(preferences.terminalFontSizeSp, preferences.terminalScrollbackLines, show)
                         }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Tactile Haptic Feedback", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "Subtle ticks on modifier keys, cursor scrub, and split-pane detents.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = forge.mutedText
+                        )
+                    }
+                    Switch(
+                        checked = preferences.hapticsEnabled,
+                        onCheckedChange = onSetHapticsEnabled
                     )
                 }
                 Spacer(Modifier.height(4.dp))

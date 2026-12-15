@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -45,6 +46,7 @@ INVENTORY = {
     "ANTIGRAVITY": {"version": "1.5.29", "source": ANTIGRAVITY},
     "CODEX": {"version": "0.177.3", "source": CODEX},
     "CLAUDE_CODE": {"version": "2.1.346", "source": f"{CLAUDE}/tree/v2.9.5"},
+    "OPENCODE": {"version": "0.15.0", "source": "https://github.com/opencode-ai/opencode"},
 }
 GLIBC_LIBRARIES = (
     "ld-linux-aarch64.so.1", "libc.so.6", "libdl.so.2", "libm.so.6",
@@ -58,8 +60,21 @@ def sha256(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def require_https(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+        raise ValueError("Agent downloads require HTTPS without embedded credentials")
+
+
+class HttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(cache, filename):
     url, expected = ARTIFACTS[filename]
+    require_https(url)
     path = cache / filename
     if path.is_file() and sha256(path) == expected:
         return path
@@ -67,7 +82,8 @@ def fetch(cache, filename):
         tmp = Path(transfer.name)
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "Narutama-standalone-packager"})
-        with urllib.request.urlopen(request, timeout=60) as source, tmp.open("wb") as destination:
+        opener = urllib.request.build_opener(HttpsRedirectHandler)
+        with opener.open(request, timeout=60) as source, tmp.open("wb") as destination:
             shutil.copyfileobj(source, destination, 1024 * 1024)
         if sha256(tmp) != expected:
             raise ValueError(f"SHA-256 mismatch for {filename}")
@@ -126,6 +142,10 @@ def package(args, output):
     ], check=True)
     for command in ("agy", "claude", "codex"):
         map_native(launcher, f"bin/{command}")
+    if getattr(args, "opencode_binary", None):
+        with args.opencode_binary.open("rb") as stream:
+            add_native(stream, "opencode_engine", "agents/opencode/opencode")
+        map_native(launcher, "bin/opencode")
 
     with tarfile.open(artifacts["agy.tar.gz"]) as archive:
         add_member(archive, "agy.va39", "agy_engine", "agents/antigravity/agy.va39")
@@ -166,11 +186,9 @@ def package(args, output):
         assets / "payload.zip", "w", zipfile.ZIP_DEFLATED, compresslevel=3
     ) as payload:
         for entry in original.infolist():
-            if entry.filename not in {"devkitd.py", "openai_agent.py"}:
+            if entry.filename not in {"devkitd.py", "openai_agent.py"} and not entry.filename.startswith("python/"):
                 with original.open(entry) as source, payload.open(entry, "w") as destination:
                     shutil.copyfileobj(source, destination, 1024 * 1024)
-        payload.write(HERE.parent / "bridge/devkitd.py", "devkitd.py")
-        payload.write(HERE.parent / "bridge/openai_agent.py", "openai_agent.py")
         payload.writestr("agents/glibc/nsswitch.conf", "hosts: files dns\n")
         payload.writestr("agents/codex/codex-package.json", codex_manifest)
         payload.writestr("agents/codex/codex-resources/", "")
@@ -186,6 +204,7 @@ def main():
     parser.add_argument("--base", type=Path, required=True, help="Existing standalone payload directory.")
     parser.add_argument("--cache", type=Path, required=True, help="Directory for SHA-256 verified downloads.")
     parser.add_argument("--clang", type=Path, required=True, help="NDK clang executable.")
+    parser.add_argument("--opencode-binary", type=Path, default=None, help="Optional verified ARM64 opencode ELF binary.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()

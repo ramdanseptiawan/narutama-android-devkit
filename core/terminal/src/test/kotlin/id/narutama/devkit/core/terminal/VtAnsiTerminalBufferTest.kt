@@ -122,6 +122,38 @@ class VtAnsiTerminalBufferTest {
         assertEquals("XYZ", lines[1].replace("▋", "").trimEnd())
     }
 
+    @Test
+    fun decMode2026SynchronizedOutputCommitsFramesAtomically() {
+        val buf = VtAnsiTerminalBuffer(cols = 60, rows = 8)
+        buf.feedBytes("Frame 1".toByteArray())
+        assertTrue(buf.plainTextTranscript().contains("Frame 1"))
+
+        // Start synchronized frame (?2026h): partial updates stay hidden behind held snapshot
+        buf.feedBytes("\u001B[?2026h\u001B[2J\u001B[HPartial Frame 2".toByteArray())
+        assertTrue(buf.synchronizedOutputActive)
+        assertTrue(buf.plainTextTranscript().contains("Frame 1"))
+        assertFalse(buf.plainTextTranscript().contains("Partial Frame 2"))
+
+        // End synchronized frame (?2026l): complete frame commits atomically
+        buf.feedBytes(" Complete\u001B[?2026l".toByteArray())
+        assertFalse(buf.synchronizedOutputActive)
+        assertTrue(buf.plainTextTranscript().contains("Partial Frame 2 Complete"))
+    }
+
+    @Test
+    fun bracketedPasteAndExtendedSgrModesAreTracked() {
+        val buf = VtAnsiTerminalBuffer(cols = 60, rows = 8)
+        assertFalse(buf.bracketedPasteMode)
+        buf.feedBytes("\u001B[?2004h\u001B[2;3;7;9mStyled\u001B[0m".toByteArray())
+        assertTrue(buf.bracketedPasteMode)
+        val snap = buf.snapshotAnnotatedLines().first()
+        assertTrue(snap.text.startsWith("Styled"))
+        assertTrue(snap.spanStyles.isNotEmpty())
+
+        buf.feedBytes("\u001B[?2004l".toByteArray())
+        assertFalse(buf.bracketedPasteMode)
+    }
+
     private fun VtAnsiTerminalBuffer.linkUrls(): List<String> =
         snapshotAnnotatedLines().flatMap { line ->
             line.getLinkAnnotations(0, line.length).map { (it.item as LinkAnnotation.Url).url }
