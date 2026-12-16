@@ -1,5 +1,6 @@
 package id.narutama.devkit.core.runtimetermux.standalone
 
+import id.narutama.devkit.core.model.BuildErrorCategory
 import id.narutama.devkit.core.model.BuildOptions
 import id.narutama.devkit.core.model.BuildRequest
 import id.narutama.devkit.core.model.BuildTask
@@ -32,18 +33,55 @@ class StandaloneJavaHomeAndBuildEngineTest {
         return root
     }
 
-    private fun startAutomatic(cfg: StandaloneRuntimeConfig, project: File, major: Int? = null): JobSnapshot {
+    private fun startAutomatic(
+        cfg: StandaloneRuntimeConfig, project: File, major: Int? = null, offline: Boolean = true
+    ): JobSnapshot {
         val engine = StandaloneBuildEngine(configProvider = { cfg })
         val job = engine.startBuild(
             BuildRequest(
                 projectId = "probe", profileId = "agp90-api36-arm64", task = BuildTask.ASSEMBLE_DEBUG,
-                options = BuildOptions(offline = true, jdkMajor = major), idempotencyKey = "probe"
+                options = BuildOptions(offline = offline, jdkMajor = major), idempotencyKey = "probe"
             ),
             project
         )
         val deadline = System.currentTimeMillis() + 5000
         while (!engine.getJob(job).status.isTerminal && System.currentTimeMillis() < deadline) Thread.sleep(25)
         return engine.getJob(job)
+    }
+
+    @Test
+    fun missingSdkPackagesTriggerOnlineRetryOnlyWhenNetworkIsAllowed() {
+        val payload = temp.newFolder("sdk-toolchain")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("sdk-home"), payload, temp.newFolder("sdk-native"), emptyMap())
+        val jdk = createFakeJdk(payload.resolve("jdk"), 17)
+        val project = temp.newFolder("sdk-project")
+
+        for (error in listOf("Failed to find target with hash string 'android-35'", "Failed to find Build Tools revision 35.0.0")) {
+            jdk.resolve("bin/java").writeText(
+                """
+                #!/bin/sh
+                if [ "${'$'}1" = '-version' ]; then
+                    echo 'openjdk version "17.0.1"' >&2
+                    exit 0
+                fi
+                case " ${'$'}* " in
+                    *' --offline '*) echo "$error" >&2; exit 1 ;;
+                    *' -Pandroid.builder.sdkDownload=true '*) exit 0 ;;
+                    *) exit 2 ;;
+                esac
+                """.trimIndent() + "\n"
+            )
+
+            val offline = startAutomatic(cfg, project)
+            assertEquals(JobStatus.FAILED, offline.status)
+            assertEquals(listOf(BuildErrorCategory.SDK_MISSING), offline.diagnostics.map { it.category })
+            assertTrue("--offline" in offline.commandArgv)
+
+            val automatic = startAutomatic(cfg, project, offline = false)
+            assertEquals(JobStatus.SUCCEEDED, automatic.status)
+            assertFalse("--offline" in automatic.commandArgv)
+            assertTrue("-Pandroid.builder.sdkDownload=true" in automatic.commandArgv)
+        }
     }
 
     @Test
@@ -97,6 +135,7 @@ class StandaloneJavaHomeAndBuildEngineTest {
         val sdkDir = File(toolchainViaSymlink, "sdk").apply { mkdirs() }
         val aapt2 = sdkDir.resolve("build-tools/36.0.0/aapt2")
         aapt2.parentFile.mkdirs()
+        sdkDir.resolve("build-tools/36.0.0/aidl").writeText("stub")
         val nativeAapt2 = realDataDir.resolve("libnarutama_aapt2.so").apply { writeText("stub") }
         Files.createSymbolicLink(aapt2.toPath(), nativeAapt2.toPath())
         val homeViaSymlink = File(symlinkedPkgDir, "home").apply { mkdirs() }
@@ -152,6 +191,9 @@ class StandaloneJavaHomeAndBuildEngineTest {
         val argv = snapshot.commandArgv
         val override = aapt2.parentFile.canonicalFile.resolve("aapt2")
         assertTrue(argv.contains("-Pandroid.aapt2FromMavenOverride=$override"))
+        val sdkInit = cfg.stateDir.canonicalFile.resolve("narutama-bundled-build-tools.gradle")
+        assertTrue(sdkInit.isFile)
+        assertTrue(argv.zipWithNext().contains("--init-script" to sdkInit.path))
         val registry = cfg.gradleHomeDir.canonicalFile.resolve("daemon/${toolchainViaSymlink.name}")
         assertTrue(argv.contains("-Dorg.gradle.daemon.registry.base=$registry"))
         assertTrue(argv.contains("-Dorg.gradle.java.home=${canonicalJdk17.path}"))

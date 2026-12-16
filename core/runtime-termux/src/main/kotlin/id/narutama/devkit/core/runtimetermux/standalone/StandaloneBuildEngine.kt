@@ -41,10 +41,12 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.InputStream
 import java.net.URI
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal class StandaloneBuildEngine(
@@ -78,6 +80,8 @@ internal class StandaloneBuildEngine(
         val buildDirectory: String = "app/build",
         val variants: List<BuildVariant> = emptyList()
     )
+
+    private data class GradleAttempt(val exitCode: Int, val missingDependency: Boolean, val missingSdk: Boolean)
 
     fun isBuildActive(): Boolean = activeJobId.get() != null
 
@@ -168,7 +172,7 @@ internal class StandaloneBuildEngine(
                 val sdkVer = mod.compileSdk ?: continue
                 val platform = if (sdkVer.startsWith("android-")) sdkVer else "android-$sdkVer"
                 if (!File(cfg.sdkDir, "platforms/$platform/android.jar").isFile) {
-                    issues += "Install SDK platform $sdkVer to build offline."
+                    issues += "SDK platform $sdkVer will be downloaded on the next build that allows network access."
                 }
             }
         }
@@ -344,10 +348,8 @@ internal class StandaloneBuildEngine(
                 add("-Porg.gradle.java.installations.auto-detect=false")
                 add("-Porg.gradle.java.installations.auto-download=false")
                 add("--build-cache")
-                if (runOfflinePass) {
-                    add("--offline")
-                    add("-Pandroid.builder.sdkDownload=false")
-                }
+                if (runOfflinePass) add("--offline")
+                add("-Pandroid.builder.sdkDownload=${!runOfflinePass}")
                 if (request.task == BuildTask.SYNC_PROJECT) {
                     add("--no-configuration-cache")
                     add("--no-configure-on-demand")
@@ -364,6 +366,15 @@ internal class StandaloneBuildEngine(
                 if (offlineMavenInit.isFile) {
                     add("--init-script")
                     add(offlineMavenInit.canonicalSpaceSafe().path)
+                }
+                val bundledTools = cfg.sdkDir.resolve("build-tools/$BUNDLED_BUILD_TOOLS_VERSION")
+                if (bundledTools.resolve("aidl").isFile && bundledTools.resolve("aapt2").isFile) {
+                    val sdkInit = cfg.stateDir.resolve("narutama-bundled-build-tools.gradle")
+                    if (!sdkInit.isFile || sdkInit.readText() != BUNDLED_BUILD_TOOLS_SCRIPT) {
+                        sdkInit.writeText(BUNDLED_BUILD_TOOLS_SCRIPT)
+                    }
+                    add("--init-script")
+                    add(sdkInit.canonicalSpaceSafe().path)
                 }
                 if (opts.parallelProjects) add("--parallel")
                 val aapt2 = cfg.aapt2Binary.absoluteFile
@@ -456,49 +467,45 @@ internal class StandaloneBuildEngine(
                 initialArgv += listOf("--init-script", unsignedInit.absolutePath)
             }
 
-            suspend fun runOnce(runArgv: List<String>): Pair<Int, Boolean> = withContext(Dispatchers.IO) {
+            suspend fun runOnce(runArgv: List<String>): GradleAttempt = withContext(Dispatchers.IO) {
                 val pb = ProcessBuilder(runArgv).directory(projectRoot)
                 pb.environment().putAll(env)
                 val proc = pb.start()
                 activeProcess.set(proc)
-                var cacheMiss = false
                 val isOfflineRun = "--offline" in runArgv
-                val outJob = async {
-                    proc.inputStream.bufferedReader().forEachLine { line ->
-                        if (isOfflineRun && StandaloneUtils.isOfflineCacheMissLine(line)) cacheMiss = true
+                val missingDependency = AtomicBoolean(false)
+                val missingSdk = AtomicBoolean(false)
+                fun readLogs(input: InputStream, stream: String) {
+                    input.bufferedReader().forEachLine { line ->
+                        if (isOfflineRun && StandaloneUtils.isOfflineCacheMissLine(line)) missingDependency.set(true)
+                        if (isOfflineRun && BuildDiagnosticClassifier.isMissingSdkPackage(line)) missingSdk.set(true)
                         synchronized(allLogLines) { if (allLogLines.size < 2000) allLogLines += line }
-                        emitEvent(jobId, JobEventType.LOG, "stdout", line)
+                        emitEvent(jobId, JobEventType.LOG, stream, line)
                     }
                 }
-                val errJob = async {
-                    proc.errorStream.bufferedReader().forEachLine { line ->
-                        if (isOfflineRun && StandaloneUtils.isOfflineCacheMissLine(line)) cacheMiss = true
-                        synchronized(allLogLines) { if (allLogLines.size < 2000) allLogLines += line }
-                        emitEvent(jobId, JobEventType.LOG, "stderr", line)
-                    }
-                }
-                awaitAll(outJob, errJob)
+                awaitAll(async { readLogs(proc.inputStream, "stdout") }, async { readLogs(proc.errorStream, "stderr") })
                 val rc = proc.waitFor()
                 activeProcess.compareAndSet(proc, null)
-                rc to cacheMiss
+                GradleAttempt(rc, missingDependency.get(), missingSdk.get())
             }
 
-            var (rc, cacheMiss) = runOnce(initialArgv)
-
-            if (rc != 0 && cacheMiss && autoWarmOnCacheMiss && jobs[jobId]?.status != JobStatus.CANCELLING && "--offline" in initialArgv) {
+            var attempt = runOnce(initialArgv)
+            if (attempt.exitCode != 0 && (attempt.missingSdk || attempt.missingDependency) &&
+                autoWarmOnCacheMiss && jobs[jobId]?.status != JobStatus.CANCELLING
+            ) {
                 emitEvent(
                     jobId, JobEventType.LOG, "system",
-                    "[Offline-First] Missing dependencies in local cache — fetching only new libraries online to warm cache for future offline builds..."
+                    "[Offline-First] Retrying online to download missing Android SDK packages or Gradle dependencies."
                 )
-                val onlineArgv = initialArgv.filterNot { it == "--offline" || it == "-Pandroid.builder.sdkDownload=false" }
+                val onlineArgv = initialArgv.filterNot { it == "--offline" || it == "-Pandroid.builder.sdkDownload=false" } +
+                    "-Pandroid.builder.sdkDownload=true"
                 jobs[jobId] = jobs[jobId]!!.copy(commandArgv = onlineArgv)
-                val retry = runOnce(onlineArgv)
-                rc = retry.first
-                cacheMiss = false
-                if (rc == 0) {
+                allLogLines.clear()
+                attempt = runOnce(onlineArgv)
+                if (attempt.exitCode == 0) {
                     emitEvent(
                         jobId, JobEventType.LOG, "system",
-                        "[Offline-First] Dependencies cached locally. Future builds of this project can run offline."
+                        "[Offline-First] Downloaded SDK packages and dependencies are available for future builds."
                     )
                 }
             }
@@ -511,6 +518,7 @@ internal class StandaloneBuildEngine(
                 return
             }
 
+            val rc = attempt.exitCode
             if (rc == 0) {
                 if (modelOutput != null && modelOutput.isFile) {
                     val parsed = json.decodeFromString<CachedBuildModel>(modelOutput.readText())
@@ -535,7 +543,7 @@ internal class StandaloneBuildEngine(
                 )
             } else {
                 val diags = mutableListOf<BuildDiagnostic>()
-                if (cacheMiss) {
+                if (attempt.missingDependency && !attempt.missingSdk) {
                     diags += BuildDiagnostic(
                         category = BuildErrorCategory.DEPENDENCY_NETWORK,
                         summary = "A required Gradle dependency is not cached.",
@@ -759,6 +767,28 @@ internal class StandaloneBuildEngine(
     }
 
     companion object {
+        private const val BUNDLED_BUILD_TOOLS_MAJOR = 36
+        private const val BUNDLED_BUILD_TOOLS_VERSION = "$BUNDLED_BUILD_TOOLS_MAJOR.0.0"
+
+        // Android cannot execute the desktop Build-Tools binaries downloaded by AGP.
+        private const val BUNDLED_BUILD_TOOLS_SCRIPT = """
+gradle.beforeProject { project ->
+    ['application', 'library', 'dynamic-feature', 'test'].each { plugin ->
+        project.pluginManager.withPlugin('com.android.' + plugin) {
+            project.extensions.getByName('androidComponents').finalizeDsl { android ->
+                def requested = android.buildToolsVersion
+                if (requested ==~ /[0-9]+(\.[0-9]+){0,2}/ &&
+                    requested.tokenize('.')[0].toInteger() < $BUNDLED_BUILD_TOOLS_MAJOR) {
+                    project.logger.lifecycle('Using bundled ARM64 Build-Tools $BUNDLED_BUILD_TOOLS_VERSION for ' +
+                        project.path + ' (requested ' + requested + ').')
+                    android.buildToolsVersion = '$BUNDLED_BUILD_TOOLS_VERSION'
+                }
+            }
+        }
+    }
+}
+"""
+
         private const val OFFLINE_MAVEN_INIT_SCRIPT = """
 def localDirs = [
     System.getenv('NARUTAMA_LOCAL_MAVEN_CACHE'),

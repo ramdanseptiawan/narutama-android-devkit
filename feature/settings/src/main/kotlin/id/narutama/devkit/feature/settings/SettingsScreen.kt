@@ -203,7 +203,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Strict offline mode (cached only)", style = MaterialTheme.typography.labelLarge)
                         Text(
-                            "Default is Offline-First: builds from local cache first and auto-downloads only missing libraries.",
+                            "Offline-First automatically downloads missing SDK packages and Gradle dependencies when needed.",
                             style = MaterialTheme.typography.bodySmall,
                             color = forge.mutedText
                         )

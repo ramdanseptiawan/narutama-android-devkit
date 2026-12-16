@@ -246,6 +246,12 @@ object SafePathValidator {
  * without modifying project files destructively (prd.md BLD-05; architecture.md §9.4).
  */
 object BuildDiagnosticClassifier {
+    private const val MISSING_SDK_PACKAGE =
+        "Failed to find target with hash string 'android-[^']+'|failed to find Build Tools revision"
+    private val missingSdkPackage = Regex(MISSING_SDK_PACKAGE, RegexOption.IGNORE_CASE)
+
+    fun isMissingSdkPackage(line: String): Boolean = missingSdkPackage.containsMatchIn(line)
+
     private data class Rule(
         val category: BuildErrorCategory,
         val regex: Regex,
@@ -278,10 +284,10 @@ object BuildDiagnosticClassifier {
         ),
         Rule(
             category = BuildErrorCategory.SDK_MISSING,
-            regex = Regex("""(?i)(Failed to find target with hash string 'android-\d+'|SDK location not found|failed to find Build Tools revision|platforms/android-\d+/android\.jar)"""),
+            regex = Regex("""(?i)($MISSING_SDK_PACKAGE|SDK location not found|platforms/android-[\w.\-]+/android\.jar|failed to install the following Android SDK packages)"""),
             summary = "Required Android SDK platform or Build-Tools revision is not installed.",
             confidence = 0.96f,
-            guidance = "Open Environment Manager to install `platforms;android-35` and `build-tools;35.0.0`, or update untracked `local.properties` through the managed profile."
+            guidance = "Run with Strict Offline disabled to let Gradle fetch required SDK packages. If the online build fails, check the SDK installation details in the Gradle log."
         ),
         Rule(
             category = BuildErrorCategory.OUT_OF_MEMORY,
