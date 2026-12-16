@@ -18,6 +18,10 @@ data class StandaloneRuntimeConfig(
     val importsDir: File get() = File(homeDir, "imports").apply { mkdirs() }
     val stateDir: File get() = File(homeDir, "state").apply { mkdirs() }
     val gradleHomeDir: File get() = File(homeDir, "cache/gradle").apply { mkdirs() }
+    // Gradle checks old daemon Java homes before starting a new daemon.
+    // Isolate each payload's registry while keeping dependency caches shared.
+    internal val daemonRegistryArg: String
+        get() = "-Dorg.gradle.daemon.registry.base=${gradleHomeDir.canonicalSpaceSafe().resolve("daemon/${toolchainRoot.name}")}"
     val localMavenCacheDir: File get() = File(homeDir, "cache/maven").apply { mkdirs() }
     val buildModelsDir: File get() = File(stateDir, "build-models").apply { mkdirs() }
     val artifactsCacheDir: File get() = File(stateDir, "artifacts").apply { mkdirs() }
@@ -61,15 +65,9 @@ internal object StandaloneUtils {
     fun bundledBuildJdks(config: StandaloneRuntimeConfig): Map<Int, File> {
         val result = linkedMapOf<Int, File>()
         val primaryCanonical = config.javaHomeDir.canonicalSpaceSafe()
-        val candidates = buildList {
-            add(primaryCanonical)
-            File(config.toolchainRoot, "jdks")
-                .listFiles()
-                ?.sortedBy { it.name }
-                ?.map { it.canonicalSpaceSafe() }
-                ?.let(::addAll)
-        }
-        for (home in candidates) {
+        for (candidate in BundledJdk.homes(config.toolchainRoot)) {
+            val home = candidate.canonicalSpaceSafe()
+            if (Files.isSymbolicLink(home.resolve("bin").toPath())) continue
             if (!isValidJavaHome(home)) continue
             val version = gradleProperty(File(home, "release"), "JAVA_VERSION")
             val match = JAVA_MAJOR_REGEX.find(version ?: if (home == primaryCanonical) "17" else "")

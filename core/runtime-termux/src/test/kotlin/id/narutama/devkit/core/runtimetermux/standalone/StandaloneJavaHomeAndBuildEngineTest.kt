@@ -3,6 +3,7 @@ package id.narutama.devkit.core.runtimetermux.standalone
 import id.narutama.devkit.core.model.BuildOptions
 import id.narutama.devkit.core.model.BuildRequest
 import id.narutama.devkit.core.model.BuildTask
+import id.narutama.devkit.core.model.JobSnapshot
 import id.narutama.devkit.core.model.JobStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -25,10 +26,58 @@ class StandaloneJavaHomeAndBuildEngineTest {
         File(root, "release").writeText("JAVA_VERSION=\"$major.0.1\"\n")
         File(serverDir, "libjvm.so").writeText("fake-jvm-$major")
         File(binDir, "java").apply {
-            writeText("#!/bin/sh\nexit 0\n")
+            writeText("#!/bin/sh\necho 'openjdk version \"$major.0.1\"' >&2\n")
             setExecutable(true)
         }
         return root
+    }
+
+    private fun startAutomatic(cfg: StandaloneRuntimeConfig, project: File, major: Int? = null): JobSnapshot {
+        val engine = StandaloneBuildEngine(configProvider = { cfg })
+        val job = engine.startBuild(
+            BuildRequest(
+                projectId = "probe", profileId = "agp90-api36-arm64", task = BuildTask.ASSEMBLE_DEBUG,
+                options = BuildOptions(offline = true, jdkMajor = major), idempotencyKey = "probe"
+            ),
+            project
+        )
+        val deadline = System.currentTimeMillis() + 5000
+        while (!engine.getJob(job).status.isTerminal && System.currentTimeMillis() < deadline) Thread.sleep(25)
+        return engine.getJob(job)
+    }
+
+    @Test
+    fun skipsFailedAndMismatchedJvmsButNeverSilentlyChangesPinnedVersions() {
+        val root = temp.newFolder("payload")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("home"), root, temp.newFolder("native"), emptyMap())
+        val jdk = createFakeJdk(root.resolve("jdk"), 17)
+        val other = createFakeJdk(root.resolve("jdks/21"), 21)
+        val project = temp.newFolder("project")
+        jdk.resolve("bin/java").writeText("#!/bin/sh\nexit 5\n")
+        val snapshot = startAutomatic(cfg, project)
+        assertEquals(other.canonicalFile.resolve("bin/java").path, snapshot.commandArgv.first())
+        assertTrue(snapshot.commandArgv.contains("-Porg.gradle.java.installations.paths=${other.canonicalPath}"))
+        assertThrows(IllegalStateException::class.java) { startAutomatic(cfg, project, 17) }
+        jdk.resolve("bin/java").writeText("#!/bin/sh\necho 'openjdk version \"21.0.1\"'\n")
+        project.resolve("gradle").mkdir()
+        project.resolve("gradle/gradle-daemon-jvm.properties").writeText("toolchainVersion=17")
+        assertThrows(IllegalStateException::class.java) { startAutomatic(cfg, project) }
+    }
+
+    @Test
+    fun repairsBrokenLauncherAndMissingCompilerBeforeBuild() {
+        val root = temp.newFolder("payload")
+        val native = temp.newFolder("native")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("home"), root, native, emptyMap())
+        val jdk = createFakeJdk(root.resolve("jdk"), 17)
+        val java = jdk.resolve("bin/java")
+        val launcher = native.resolve("libnarutama_jvm_launcher.so")
+        Files.move(java.toPath(), launcher.toPath())
+        Files.createSymbolicLink(java.toPath(), native.resolve("removed.so").toPath())
+        val snapshot = startAutomatic(cfg, temp.newFolder("project"))
+        assertEquals(JobStatus.SUCCEEDED, snapshot.status)
+        assertEquals(launcher.canonicalFile, java.canonicalFile)
+        assertEquals(launcher.canonicalFile, jdk.resolve("bin/javac").canonicalFile)
     }
 
     @Test
@@ -46,6 +95,10 @@ class StandaloneJavaHomeAndBuildEngineTest {
             writeText("stub")
         }
         val sdkDir = File(toolchainViaSymlink, "sdk").apply { mkdirs() }
+        val aapt2 = sdkDir.resolve("build-tools/36.0.0/aapt2")
+        aapt2.parentFile.mkdirs()
+        val nativeAapt2 = realDataDir.resolve("libnarutama_aapt2.so").apply { writeText("stub") }
+        Files.createSymbolicLink(aapt2.toPath(), nativeAapt2.toPath())
         val homeViaSymlink = File(symlinkedPkgDir, "home").apply { mkdirs() }
         val nativeViaSymlink = File(symlinkedPkgDir, "native").apply { mkdirs() }
 
@@ -97,6 +150,10 @@ class StandaloneJavaHomeAndBuildEngineTest {
         assertFalse("Invalid desktop .gradle/config.properties java.home must be removed", localConfig.exists())
 
         val argv = snapshot.commandArgv
+        val override = aapt2.parentFile.canonicalFile.resolve("aapt2")
+        assertTrue(argv.contains("-Pandroid.aapt2FromMavenOverride=$override"))
+        val registry = cfg.gradleHomeDir.canonicalFile.resolve("daemon/${toolchainViaSymlink.name}")
+        assertTrue(argv.contains("-Dorg.gradle.daemon.registry.base=$registry"))
         assertTrue(argv.contains("-Dorg.gradle.java.home=${canonicalJdk17.path}"))
         assertTrue(
             argv.contains("-Porg.gradle.java.installations.paths=${canonicalJdk17.path},${canonicalJdk21.path}")
@@ -160,6 +217,8 @@ class StandaloneJavaHomeAndBuildEngineTest {
         }
         val argv = engine.getJob(jobId).commandArgv
         assertEquals(File(jdk21, "bin/java").path, argv.first())
+        val registry = cfg.gradleHomeDir.canonicalFile.resolve("daemon/${root.name}")
+        assertTrue(argv.contains("-Dorg.gradle.daemon.registry.base=$registry"))
         assertTrue(argv.contains("-Dorg.gradle.java.home=${jdk21.path}"))
     }
 

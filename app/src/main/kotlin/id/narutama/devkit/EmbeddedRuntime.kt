@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.StatFs
 import android.system.Os
 import android.util.AtomicFile
+import id.narutama.devkit.core.runtimetermux.standalone.BundledJdk
 import id.narutama.devkit.core.runtimetermux.standalone.StandaloneRuntimeConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -282,9 +283,7 @@ internal class EmbeddedRuntime(private val context: Context) {
                 0.90f
             )
         )
-        val upgradedJvmLauncher = nativeDir.resolve("libnarutama_jvm_launcher.so").takeIf { it.isFile }
-        val fallbackJvmLauncher = nativeDir.resolve("libnarutama_jvm_runner.so")
-        val effectiveJvmLauncher = upgradedJvmLauncher ?: fallbackJvmLauncher
+        val effectiveJvmLauncher = BundledJdk.launcher(nativeDir)
 
         assets.open("narutama-embedded/native.tsv").bufferedReader().useLines { lines ->
             lines.filter(String::isNotBlank).forEach { line ->
@@ -315,23 +314,7 @@ internal class EmbeddedRuntime(private val context: Context) {
             }
         }
 
-        // Ensure every bundled JDK home exposes the complete JDK toolset expected by Gradle's Jvm.findExecutable().
-        if (effectiveJvmLauncher.isFile) {
-            val jdkHomes = buildList {
-                add(root.resolve("jdk"))
-                root.resolve("jdks").listFiles()?.filter { it.isDirectory }?.let(::addAll)
-            }
-            for (jdkHome in jdkHomes) {
-                if (!jdkHome.resolve("lib/server/libjvm.so").isFile) continue
-                val binDir = jdkHome.resolve("bin").apply { mkdirs() }
-                for (tool in JDK_TOOL_COMMANDS) {
-                    val link = binDir.resolve(tool)
-                    Files.deleteIfExists(link.toPath())
-                    Os.symlink(effectiveJvmLauncher.path, link.path)
-                }
-            }
-        }
-
+        BundledJdk.repairLinks(root, nativeDir)
         ready.writeText(version)
         return root
     }
@@ -346,9 +329,5 @@ internal class EmbeddedRuntime(private val context: Context) {
     companion object {
         private val SHA256_HEX_REGEX = Regex("[0-9a-f]{64}")
         private val PACKAGED_SO_REGEX = Regex("lib[A-Za-z0-9_.+-]+\\.so")
-        private val JDK_TOOL_COMMANDS = listOf(
-            "java", "javac", "javadoc", "jar", "jarsigner",
-            "javap", "jdeps", "keytool", "jlink", "jmod"
-        )
     }
 }

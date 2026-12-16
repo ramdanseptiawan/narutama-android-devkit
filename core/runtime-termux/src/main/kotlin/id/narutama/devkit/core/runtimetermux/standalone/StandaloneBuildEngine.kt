@@ -277,7 +277,6 @@ internal class StandaloneBuildEngine(
 
             StandaloneUtils.sanitizeLocalGradleConfig(projectRoot)
 
-            val bundledJdks = StandaloneUtils.bundledBuildJdks(cfg)
             val criteria = StandaloneUtils.gradleProperty(
                 File(projectRoot, "gradle/gradle-daemon-jvm.properties"),
                 "toolchainVersion"
@@ -286,35 +285,21 @@ internal class StandaloneBuildEngine(
                 error("This project requires JDK $criteria (gradle-daemon-jvm.properties). Select Automatic or JDK $criteria in Gradle JDK settings.")
             }
             val selectedJdkMajor = criteria ?: opts.jdkMajor
+            val bundledJdks = BundledJdk.verified(cfg, notices)
             val activeJdkHome = if (selectedJdkMajor != null) {
                 bundledJdks[selectedJdkMajor]
-                    ?: error("JDK $selectedJdkMajor is not bundled with this Narutama build.")
+                    ?: error("JDK $selectedJdkMajor is required but unavailable. " + notices.joinToString(" "))
             } else {
-                cfg.javaHomeDir.canonicalSpaceSafe()
-            }.canonicalSpaceSafe()
-
-            check(StandaloneUtils.isValidJavaHome(activeJdkHome)) {
-                "Bundled OpenJDK runtime at ${activeJdkHome.path} is incomplete (missing bin/java or libjvm.so). Restart Narutama to repair toolchain links."
+                bundledJdks.values.firstOrNull()
+                    ?: error("No working bundled JDK found. " + notices.joinToString(" "))
             }
-
-            val env = cfg.env.toMutableMap()
+            notices += "Gradle JDK ${bundledJdks.entries.first { it.value == activeJdkHome }.key} ($activeJdkHome)"
+            val env = BundledJdk.environment(cfg, activeJdkHome)
             env["GRADLE_USER_HOME"] = cfg.gradleHomeDir.canonicalSpaceSafe().path
             env["NARUTAMA_LOCAL_MAVEN_CACHE"] = cfg.localMavenCacheDir.canonicalSpaceSafe().path
             env["NARUTAMA_JVM_XMX"] = "${opts.maxHeapMiB}m"
             env["ANDROID_HOME"] = cfg.sdkDir.canonicalSpaceSafe().path
             env["ANDROID_SDK_ROOT"] = cfg.sdkDir.canonicalSpaceSafe().path
-            env["JAVA_HOME"] = activeJdkHome.path
-
-            val activeBin = File(activeJdkHome, "bin").path
-            val existingPath = env["PATH"].orEmpty().split(':').filter { it.isNotBlank() && it != activeBin }
-            env["PATH"] = (listOf(activeBin) + existingPath).joinToString(":")
-
-            val activeLib = File(activeJdkHome, "lib").path
-            val activeServerLib = File(activeJdkHome, "lib/server").path
-            val existingLd = env["LD_LIBRARY_PATH"].orEmpty().split(':')
-                .filter { it.isNotBlank() && it != activeLib && it != activeServerLib }
-            env["LD_LIBRARY_PATH"] = (listOf(activeLib, activeServerLib) + existingLd).joinToString(":")
-
             val javaBin = File(activeJdkHome, "bin/java").path
             val allToolchainPaths = (listOf(activeJdkHome) + bundledJdks.values)
                 .map { it.canonicalSpaceSafe().path }
@@ -353,6 +338,7 @@ internal class StandaloneBuildEngine(
                 add("--console=plain")
                 add("--max-workers=${opts.workers}")
                 add("-Dorg.gradle.jvmargs=$jvmArgs")
+                add(cfg.daemonRegistryArg)
                 add("-Dorg.gradle.java.home=${activeJdkHome.path}")
                 add("-Porg.gradle.java.installations.paths=$allToolchainPaths")
                 add("-Porg.gradle.java.installations.auto-detect=false")
@@ -380,7 +366,12 @@ internal class StandaloneBuildEngine(
                     add(offlineMavenInit.canonicalSpaceSafe().path)
                 }
                 if (opts.parallelProjects) add("--parallel")
-                if (cfg.aapt2Binary.exists()) add("-Pandroid.aapt2FromMavenOverride=${cfg.aapt2Binary.canonicalSpaceSafe().path}")
+                val aapt2 = cfg.aapt2Binary.absoluteFile
+                if (aapt2.isFile) {
+                    // AGP requires the executable name "aapt2", even when linked to a packaged .so.
+                    val executable = aapt2.parentFile!!.canonicalSpaceSafe().resolve(aapt2.name)
+                    add("-Pandroid.aapt2FromMavenOverride=$executable")
+                }
                 if (gradleTask == "assembleRelease") add("-Pandroid.enableResourceOptimizations=false")
             }
 
@@ -402,7 +393,7 @@ internal class StandaloneBuildEngine(
             jobStreams[jobIdStr] = MutableSharedFlow(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
             scope.launch {
-                executeBuildJob(jobIdStr, request, projectRoot, argv, env, gradleTask, autoWarmOnCacheMiss, notices, cfg)
+                executeBuildJob(jobIdStr, request, projectRoot, argv, env, gradleTask, autoWarmOnCacheMiss, notices, cfg.copy(env = env))
             }
             return JobId(jobIdStr)
         } catch (e: Exception) {

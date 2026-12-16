@@ -115,6 +115,7 @@ class StandaloneRuntimeBackend(
                 "-Xmx128m",
                 "-cp", cfg.gradleLauncherJar.absolutePath,
                 "org.gradle.launcher.GradleMain",
+                cfg.daemonRegistryArg,
                 "--stop"
             )
             StandaloneUtils.runCommand(argv, cfg.homeDir, cfg.env, timeoutSec = 10)
