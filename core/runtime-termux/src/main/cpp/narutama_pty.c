@@ -117,6 +117,8 @@ Java_id_narutama_devkit_core_runtimetermux_standalone_NativePty_spawnPty(
         (*env)->SetIntArrayRegion(env, result, 0, 2, pair);
     } else {
         close(master_fd);
+        kill(-pid, SIGKILL);
+        waitpid(pid, NULL, 0);
     }
     return result;
 

@@ -1,5 +1,6 @@
 package id.narutama.devkit.core.security
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -183,10 +184,13 @@ class GitCredentialVault(private val context: Context) {
             val sshBin = sshBinaryPath?.takeIf { File(it).isFile } ?: "ssh"
             val knownHosts = File(sshDir, "known_hosts").absolutePath
             env["GIT_SSH_COMMAND"] =
-                "$sshBin -i ${sshPrivateKeyFile.absolutePath} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$knownHosts"
+                "${shellSingleQuote(sshBin)} -i ${shellSingleQuote(sshPrivateKeyFile.absolutePath)} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=${shellSingleQuote(knownHosts)}"
         }
         return env
     }
+
+    private fun shellSingleQuote(value: String): String =
+        "'" + value.replace("'", "'\"'\"'") + "'"
 }
 
 /**
@@ -215,6 +219,7 @@ object PinnedLoopbackTls {
             "Expected 64-char hex SHA-256 certificate fingerprint."
         }
 
+        @SuppressLint("CustomX509TrustManager")
         return object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
                 throw CertificateException("Client authentication is not supported by client trust manager.")

@@ -48,8 +48,11 @@ import id.narutama.devkit.core.runtimeapi.PairingEnrollment
 import id.narutama.devkit.core.runtimeapi.RuntimeBackend
 import id.narutama.devkit.core.runtimeapi.TerminalConnection
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -57,6 +60,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -75,11 +80,16 @@ class StandaloneRuntimeBackend(
     @Volatile
     private var runtimeConfig: StandaloneRuntimeConfig? = null
 
+    private val persistenceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val projects = ConcurrentHashMap<String, Project>()
     private val ptySessions = ConcurrentHashMap<String, PtySessionHost>()
     private val openAiSessions = ConcurrentHashMap<String, OpenAiTerminalSession>()
     private val sessionMeta = ConcurrentHashMap<String, TerminalSession>()
-    private val buildEngine = StandaloneBuildEngine { requireConfig() }
+    private val buildEngine = StandaloneBuildEngine(
+        configProvider = { requireConfig() },
+        onJobUpdated = { job -> persistenceScope.launch { runCatching { database.upsertBuildJob(job) } } },
+        onArtifactCollected = { artifact -> persistenceScope.launch { runCatching { database.upsertArtifact(artifact) } } }
+    )
 
     private val embeddedProfileId = "agp90-api36-arm64"
     private val maxEditorBytes = 2 * 1024 * 1024L
@@ -132,7 +142,11 @@ class StandaloneRuntimeBackend(
         val target = projectsIndexFile(cfg)
         val tmp = File(cfg.stateDir, "projects_index.json.tmp")
         tmp.writeText(json.encodeToString(projects.toMap()))
-        tmp.renameTo(target)
+        runCatching {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+        }.onFailure {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
     }
 
     private fun resolveSafePath(projectId: String, relativePath: String): File {
@@ -460,24 +474,25 @@ class StandaloneRuntimeBackend(
         shallow: Boolean
     ): Project = withContext(ioDispatcher) {
         val cfg = requireConfig()
-        val trimmedUrl = httpsUrl.trim()
-        val isHttps = trimmedUrl.startsWith("https://")
-        val isSsh = trimmedUrl.startsWith("git@") || trimmedUrl.startsWith("ssh://")
-        require(isHttps || isSsh) { "Use an HTTPS (https://...) or SSH (git@...) repository URL." }
+        val validatedUrl = SafePathValidator.validateGitCloneUrl(httpsUrl).getOrThrow()
+        val validatedBranch = branch?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            SafePathValidator.validateGitBranchName(it).getOrThrow()
+        }
+        val isHttps = validatedUrl.startsWith("https://", ignoreCase = true)
         if (isHttps && !accessToken.isNullOrBlank()) {
-            gitCredentialVault?.storePatForUrl(trimmedUrl, accessToken.trim())
+            gitCredentialVault?.storePatForUrl(validatedUrl, accessToken.trim())
         }
         val pid = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val root = File(cfg.projectsDir, pid)
         val argv = mutableListOf(cfg.gitBinary.path, "clone")
         if (shallow) argv += listOf("--depth", "1")
-        if (!branch.isNullOrBlank()) argv += listOf("--branch", branch.trim())
-        argv += listOf(trimmedUrl, root.absolutePath)
+        if (validatedBranch != null) argv += listOf("--branch", validatedBranch)
+        argv += listOf("--", validatedUrl, root.absolutePath)
 
         val sshBin = File(cfg.toolchainRoot, "bin/ssh").takeIf { it.isFile }?.absolutePath
         val authEnv = gitCredentialVault?.buildGitAuthEnv(
-            remoteUrl = trimmedUrl,
+            remoteUrl = validatedUrl,
             explicitToken = accessToken,
             stateDir = cfg.stateDir,
             bashPath = cfg.bashBinary.absolutePath,
@@ -492,17 +507,19 @@ class StandaloneRuntimeBackend(
             error("Git clone failed: ${cleanErr.lines().firstOrNull { it.isNotBlank() } ?: "exit $rc"}")
         }
         val (_, branchOut, _) = StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, "rev-parse", "--abbrev-ref", "HEAD"), root, cfg.env, 15)
+        val (detectedName, detectedPackage) = StandaloneUtils.detectWorkspaceIdentity(root)
+        val slug = validatedUrl.substringAfterLast('/').substringAfterLast(':').removeSuffix(".git")
         val proj = Project(
             id = pid,
             runtimeId = "embedded-native",
-            displayName = displayName.ifBlank { trimmedUrl.substringAfterLast('/').substringAfterLast(':').removeSuffix(".git") },
-            packageName = "",
+            displayName = displayName.trim().ifBlank { detectedName ?: slug },
+            packageName = detectedPackage,
             relativeRootId = "projects/$pid",
             templateId = "git-clone",
             profileId = embeddedProfileId,
             trustState = TrustState.UNTRUSTED_READ_ONLY,
-            gitBranch = branchOut.trim().ifBlank { branch ?: "main" },
-            remoteUrl = trimmedUrl,
+            gitBranch = branchOut.trim().ifBlank { validatedBranch ?: "main" },
+            remoteUrl = validatedUrl,
             createdAtEpochMs = now,
             lastOpenedAtEpochMs = now
         )
@@ -533,14 +550,29 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun registerImportedFolder(projectId: String, folderName: String): Project = withContext(ioDispatcher) {
+        val normalizedId = runCatching { UUID.fromString(projectId).toString() }.getOrNull()
+        require(normalizedId == projectId) { "Folder import requires a valid workspace UUID." }
+        projects[projectId]?.let { return@withContext it }
+
         val cfg = requireConfig()
+        val staged = File(cfg.importsDir, projectId)
+        val root = File(cfg.projectsDir, projectId)
+        require(staged.isDirectory && !Files.isSymbolicLink(staged.toPath()) && !root.exists()) {
+            "The selected project folder was not staged."
+        }
+        val (detectedName, detectedPackage) = StandaloneUtils.detectWorkspaceIdentity(staged)
+        runCatching {
+            Files.move(staged.toPath(), root.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        }.onFailure {
+            staged.copyRecursively(root, overwrite = false)
+            staged.deleteRecursively()
+        }
         val now = System.currentTimeMillis()
-        val root = File(cfg.projectsDir, projectId).apply { mkdirs() }
         val proj = Project(
             id = projectId,
             runtimeId = "embedded-native",
-            displayName = folderName,
-            packageName = "",
+            displayName = detectedName ?: folderName.trim().ifBlank { "Android project" },
+            packageName = detectedPackage,
             relativeRootId = "projects/$projectId",
             templateId = "folder-import",
             profileId = embeddedProfileId,
@@ -551,7 +583,13 @@ class StandaloneRuntimeBackend(
             lastOpenedAtEpochMs = now
         )
         projects[projectId] = proj
-        saveProjects()
+        try {
+            saveProjects()
+        } catch (e: Exception) {
+            projects.remove(projectId)
+            runCatching { Files.move(root.toPath(), staged.toPath(), StandardCopyOption.REPLACE_EXISTING) }
+            throw e
+        }
         database.upsertProject(proj)
         proj
     }
@@ -832,7 +870,8 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitCheckoutBranch(projectId: String, branch: String, create: Boolean): GitStatus = withContext(ioDispatcher) {
-        val args = if (create) arrayOf("checkout", "-b", branch.trim()) else arrayOf("checkout", branch.trim())
+        val validBranch = SafePathValidator.validateGitBranchName(branch).getOrThrow()
+        val args = if (create) arrayOf("checkout", "-b", validBranch) else arrayOf("checkout", validBranch)
         val (rc, _, stderr) = runGit(projectId, *args)
         if (rc != 0) error(stderr.trim().ifBlank { "Checkout failed." })
         gitStatus(projectId)
@@ -940,21 +979,18 @@ class StandaloneRuntimeBackend(
             if (reverse) add("--reverse")
             add("-")
         }
-        val pb = ProcessBuilder(argv).directory(root)
-        pb.environment().putAll(cfg.env)
-        val proc = pb.start()
-        proc.outputStream.use { out ->
-            out.write(patch.toByteArray(Charsets.UTF_8))
-            out.flush()
-        }
-        val stderr = proc.errorStream.bufferedReader().readText()
-        val ok = proc.waitFor(20, java.util.concurrent.TimeUnit.SECONDS)
-        if (!ok) {
-            proc.destroyForcibly()
+        val (rc, _, stderr) = StandaloneUtils.runCommand(
+            argv = argv,
+            cwd = root,
+            env = cfg.env,
+            timeoutSec = 20,
+            stdinBytes = patch.toByteArray(Charsets.UTF_8)
+        )
+        if (rc == 124) {
             error("git apply timed out.")
         }
-        if (proc.exitValue() != 0) {
-            error(stderr.trim().ifBlank { "Failed to apply hunk (exit ${proc.exitValue()})." })
+        if (rc != 0) {
+            error(stderr.trim().ifBlank { "Failed to apply hunk (exit $rc)." })
         }
         gitStatus(projectId)
     }

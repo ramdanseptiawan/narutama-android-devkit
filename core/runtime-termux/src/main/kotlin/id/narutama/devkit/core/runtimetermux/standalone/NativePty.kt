@@ -6,6 +6,7 @@ import id.narutama.devkit.core.runtimeapi.TerminalConnection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -61,6 +62,15 @@ internal class PtySessionHost(
     private val inputStream = FileInputStream(pfd.fileDescriptor)
     private val outputStream = FileOutputStream(pfd.fileDescriptor)
     private val closed = AtomicBoolean(false)
+    private val fdClosed = AtomicBoolean(false)
+
+    private fun closeMasterFdOnce() {
+        if (fdClosed.compareAndSet(false, true)) {
+            runCatching { inputStream.close() }
+            runCatching { outputStream.close() }
+            runCatching { pfd.close() }
+        }
+    }
 
     @Volatile var cols: Int = initialCols
     @Volatile var rows: Int = initialRows
@@ -100,6 +110,8 @@ internal class PtySessionHost(
                 val rc = NativePty.waitPid(pid, true).let { if (it < 0) 0 else it }
                 exitCode = rc
                 isRunning = false
+                closed.set(true)
+                closeMasterFdOnce()
                 statusFlow.tryEmit("EXITED:$rc")
                 onExited(rc)
             }
@@ -139,7 +151,7 @@ internal class PtySessionHost(
             val r = rows.coerceIn(8, 150)
             this@PtySessionHost.cols = c
             this@PtySessionHost.rows = r
-            if (!closed.get() && isRunning) {
+            if (!closed.get() && !fdClosed.get() && isRunning) {
                 NativePty.resizePty(pfd.fd, pid, c, r)
             }
         }
@@ -155,11 +167,15 @@ internal class PtySessionHost(
         statusFlow.tryEmit("DISCONNECTED")
         NativePty.killProcessGroup(pid, 15) // SIGTERM
         scope.launch {
-            kotlinx.coroutines.delay(300)
-            if (NativePty.waitPid(pid, false) < 0) {
-                NativePty.killProcessGroup(pid, 9) // SIGKILL
+            try {
+                kotlinx.coroutines.delay(300)
+                if (NativePty.waitPid(pid, false) < 0) {
+                    NativePty.killProcessGroup(pid, 9) // SIGKILL
+                }
+            } finally {
+                closeMasterFdOnce()
+                scope.cancel()
             }
-            runCatching { pfd.close() }
         }
     }
 

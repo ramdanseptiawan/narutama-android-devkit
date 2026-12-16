@@ -46,10 +46,11 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
-import java.util.zip.ZipFile
 
 internal class StandaloneBuildEngine(
-    private val configProvider: () -> StandaloneRuntimeConfig
+    private val configProvider: () -> StandaloneRuntimeConfig,
+    private val onJobUpdated: (JobSnapshot) -> Unit = {},
+    private val onArtifactCollected: (Artifact) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -120,6 +121,7 @@ internal class StandaloneBuildEngine(
         if (!current.status.isTerminal && current.status != JobStatus.CANCELLING) {
             val updated = current.copy(status = JobStatus.CANCELLING)
             jobs[id.value] = updated
+            onJobUpdated(updated)
             emitEvent(id.value, JobEventType.STATE, "system", "Stopping Gradle", status = JobStatus.CANCELLING)
             activeProcess.get()?.let { proc ->
                 runCatching { proc.destroy() }
@@ -273,28 +275,51 @@ internal class StandaloneBuildEngine(
                 }
             }
 
-            val env = cfg.env.toMutableMap()
-            env["GRADLE_USER_HOME"] = cfg.gradleHomeDir.absolutePath
-            env["NARUTAMA_LOCAL_MAVEN_CACHE"] = cfg.localMavenCacheDir.absolutePath
-            env["NARUTAMA_JVM_XMX"] = "${opts.maxHeapMiB}m"
-            env["ANDROID_HOME"] = cfg.sdkDir.absolutePath
+            StandaloneUtils.sanitizeLocalGradleConfig(projectRoot)
 
-            val criteria = StandaloneUtils.gradleProperty(File(projectRoot, "gradle/gradle-daemon-jvm.properties"), "toolchainVersion")?.toIntOrNull()
-            val selectedJdkMajor = criteria ?: opts.jdkMajor
-            val javaBin = if (selectedJdkMajor != null) {
-                val jdkHome = StandaloneUtils.bundledBuildJdks(cfg)[selectedJdkMajor]
-                    ?: error("JDK $selectedJdkMajor is not bundled with this Narutama build.")
-                env["JAVA_HOME"] = jdkHome.absolutePath
-                env["PATH"] = "${File(jdkHome, "bin").absolutePath}:${env["PATH"].orEmpty()}"
-                env["LD_LIBRARY_PATH"] = listOf(
-                    File(jdkHome, "lib").absolutePath,
-                    File(jdkHome, "lib/server").absolutePath,
-                    env["LD_LIBRARY_PATH"].orEmpty()
-                ).filter { it.isNotBlank() }.joinToString(":")
-                File(jdkHome, "bin/java").absolutePath
-            } else {
-                File(cfg.javaHomeDir, "bin/java").absolutePath
+            val bundledJdks = StandaloneUtils.bundledBuildJdks(cfg)
+            val criteria = StandaloneUtils.gradleProperty(
+                File(projectRoot, "gradle/gradle-daemon-jvm.properties"),
+                "toolchainVersion"
+            )?.trim()?.toIntOrNull()
+            if (opts.jdkMajor != null && criteria != null && criteria != opts.jdkMajor) {
+                error("This project requires JDK $criteria (gradle-daemon-jvm.properties). Select Automatic or JDK $criteria in Gradle JDK settings.")
             }
+            val selectedJdkMajor = criteria ?: opts.jdkMajor
+            val activeJdkHome = if (selectedJdkMajor != null) {
+                bundledJdks[selectedJdkMajor]
+                    ?: error("JDK $selectedJdkMajor is not bundled with this Narutama build.")
+            } else {
+                cfg.javaHomeDir.canonicalSpaceSafe()
+            }.canonicalSpaceSafe()
+
+            check(StandaloneUtils.isValidJavaHome(activeJdkHome)) {
+                "Bundled OpenJDK runtime at ${activeJdkHome.path} is incomplete (missing bin/java or libjvm.so). Restart Narutama to repair toolchain links."
+            }
+
+            val env = cfg.env.toMutableMap()
+            env["GRADLE_USER_HOME"] = cfg.gradleHomeDir.canonicalSpaceSafe().path
+            env["NARUTAMA_LOCAL_MAVEN_CACHE"] = cfg.localMavenCacheDir.canonicalSpaceSafe().path
+            env["NARUTAMA_JVM_XMX"] = "${opts.maxHeapMiB}m"
+            env["ANDROID_HOME"] = cfg.sdkDir.canonicalSpaceSafe().path
+            env["ANDROID_SDK_ROOT"] = cfg.sdkDir.canonicalSpaceSafe().path
+            env["JAVA_HOME"] = activeJdkHome.path
+
+            val activeBin = File(activeJdkHome, "bin").path
+            val existingPath = env["PATH"].orEmpty().split(':').filter { it.isNotBlank() && it != activeBin }
+            env["PATH"] = (listOf(activeBin) + existingPath).joinToString(":")
+
+            val activeLib = File(activeJdkHome, "lib").path
+            val activeServerLib = File(activeJdkHome, "lib/server").path
+            val existingLd = env["LD_LIBRARY_PATH"].orEmpty().split(':')
+                .filter { it.isNotBlank() && it != activeLib && it != activeServerLib }
+            env["LD_LIBRARY_PATH"] = (listOf(activeLib, activeServerLib) + existingLd).joinToString(":")
+
+            val javaBin = File(activeJdkHome, "bin/java").path
+            val allToolchainPaths = (listOf(activeJdkHome) + bundledJdks.values)
+                .map { it.canonicalSpaceSafe().path }
+                .distinct()
+                .joinToString(",")
 
             val wrapperJar = File(projectRoot, "gradle/wrapper/gradle-wrapper.jar")
             val daemonFlag = if (opts.useGradleDaemon && !opts.lowResourceProfile) "--daemon" else "--no-daemon"
@@ -303,9 +328,9 @@ internal class StandaloneBuildEngine(
                 prefix += "-Xmx${opts.maxHeapMiB}m"
             }
             if (!preferBundledGradle && wrapperJar.isFile) {
-                prefix += listOf("-classpath", wrapperJar.absolutePath, "org.gradle.wrapper.GradleWrapperMain")
+                prefix += listOf("-classpath", wrapperJar.canonicalSpaceSafe().path, "org.gradle.wrapper.GradleWrapperMain")
             } else {
-                prefix += listOf("-cp", cfg.gradleLauncherJar.absolutePath, "org.gradle.launcher.GradleMain")
+                prefix += listOf("-cp", cfg.gradleLauncherJar.canonicalSpaceSafe().path, "org.gradle.launcher.GradleMain")
             }
 
             val gradleTask = when (request.task) {
@@ -319,6 +344,7 @@ internal class StandaloneBuildEngine(
                 request.task == BuildTask.CUSTOM && ':' in gradleTask -> gradleTask
                 else -> "${request.module.trimEnd(':')}:$gradleTask"
             }
+            val jvmArgs = StandaloneUtils.gradleJvmArgs(projectRoot, cfg.gradleHomeDir, opts.maxHeapMiB)
 
             val argv = mutableListOf<String>().apply {
                 addAll(prefix)
@@ -326,7 +352,11 @@ internal class StandaloneBuildEngine(
                 add(daemonFlag)
                 add("--console=plain")
                 add("--max-workers=${opts.workers}")
-                add("-Dorg.gradle.jvmargs=-Xmx${opts.maxHeapMiB}m -Dfile.encoding=UTF-8")
+                add("-Dorg.gradle.jvmargs=$jvmArgs")
+                add("-Dorg.gradle.java.home=${activeJdkHome.path}")
+                add("-Porg.gradle.java.installations.paths=$allToolchainPaths")
+                add("-Porg.gradle.java.installations.auto-detect=false")
+                add("-Porg.gradle.java.installations.auto-download=false")
                 add("--build-cache")
                 if (runOfflinePass) {
                     add("--offline")
@@ -340,21 +370,21 @@ internal class StandaloneBuildEngine(
                 val sqliteLib = File(supportDir, "libsqlitejdbc.so")
                 val sqliteInit = File(supportDir, "android-sqlite.gradle")
                 if (sqliteLib.isFile && sqliteInit.isFile) {
-                    env["NARUTAMA_SQLITE_NATIVE_336"] = sqliteLib.absolutePath
+                    env["NARUTAMA_SQLITE_NATIVE_336"] = sqliteLib.canonicalSpaceSafe().path
                     add("--init-script")
-                    add(sqliteInit.absolutePath)
+                    add(sqliteInit.canonicalSpaceSafe().path)
                 }
                 val offlineMavenInit = File(supportDir, "offline-maven.gradle")
                 if (offlineMavenInit.isFile) {
                     add("--init-script")
-                    add(offlineMavenInit.absolutePath)
+                    add(offlineMavenInit.canonicalSpaceSafe().path)
                 }
-                if (opts.jdkMajor != null) add("-Dorg.gradle.java.home=${env["JAVA_HOME"]}")
-                if (selectedJdkMajor != null) add("-Porg.gradle.java.installations.paths=${env["JAVA_HOME"]}")
                 if (opts.parallelProjects) add("--parallel")
-                if (cfg.aapt2Binary.exists()) add("-Pandroid.aapt2FromMavenOverride=${cfg.aapt2Binary.absolutePath}")
+                if (cfg.aapt2Binary.exists()) add("-Pandroid.aapt2FromMavenOverride=${cfg.aapt2Binary.canonicalSpaceSafe().path}")
                 if (gradleTask == "assembleRelease") add("-Pandroid.enableResourceOptimizations=false")
             }
+
+            pruneFinishedJobs()
 
             val snap = JobSnapshot(
                 id = JobId(jobIdStr),
@@ -367,6 +397,7 @@ internal class StandaloneBuildEngine(
                 variant = request.variant
             )
             jobs[jobIdStr] = snap
+            onJobUpdated(snap)
             jobEvents[jobIdStr] = ArrayDeque()
             jobStreams[jobIdStr] = MutableSharedFlow(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -396,7 +427,9 @@ internal class StandaloneBuildEngine(
         val allLogLines = mutableListOf<String>()
         try {
             if (jobs[jobId]?.status == JobStatus.CANCELLING) return
-            jobs[jobId] = jobs[jobId]!!.copy(status = JobStatus.RUNNING)
+            val runningSnap = jobs[jobId]!!.copy(status = JobStatus.RUNNING)
+            jobs[jobId] = runningSnap
+            onJobUpdated(runningSnap)
             emitEvent(jobId, JobEventType.STATE, "system", "Executing: ${initialArgv.joinToString(" ")}", status = JobStatus.RUNNING)
             notices.forEach { emitEvent(jobId, JobEventType.LOG, "system", it) }
 
@@ -480,7 +513,9 @@ internal class StandaloneBuildEngine(
             }
 
             if (jobs[jobId]?.status == JobStatus.CANCELLING) {
-                jobs[jobId] = jobs[jobId]!!.copy(status = JobStatus.CANCELLED, finishedAtEpochMs = System.currentTimeMillis())
+                val cancelledSnap = jobs[jobId]!!.copy(status = JobStatus.CANCELLED, finishedAtEpochMs = System.currentTimeMillis())
+                jobs[jobId] = cancelledSnap
+                onJobUpdated(cancelledSnap)
                 emitEvent(jobId, JobEventType.STATE, "system", "Gradle stopped", status = JobStatus.CANCELLED)
                 return
             }
@@ -493,12 +528,15 @@ internal class StandaloneBuildEngine(
                 }
                 val collected = collectArtifacts(jobId, request, projectRoot, gradleTask, cfg)
                 val ids = collected.map { it.id }
-                jobs[jobId] = jobs[jobId]!!.copy(
+                val succeededSnap = jobs[jobId]!!.copy(
                     status = JobStatus.SUCCEEDED,
                     exitCode = 0,
                     artifactIds = ids,
                     finishedAtEpochMs = System.currentTimeMillis()
                 )
+                jobs[jobId] = succeededSnap
+                onJobUpdated(succeededSnap)
+                collected.forEach(onArtifactCollected)
                 emitEvent(
                     jobId, JobEventType.STATE, "system",
                     if (modelOutput != null) "Gradle Sync completed" else "Job completed (exit 0)",
@@ -519,17 +557,21 @@ internal class StandaloneBuildEngine(
                     diags += BuildDiagnosticClassifier.classify(allLogLines)
                 }
                 diags.forEach { d -> emitEvent(jobId, JobEventType.DIAGNOSTIC, "system", d.summary, diagnostic = d) }
-                jobs[jobId] = jobs[jobId]!!.copy(
+                val failedSnap = jobs[jobId]!!.copy(
                     status = JobStatus.FAILED,
                     exitCode = rc,
                     diagnostics = diags,
                     finishedAtEpochMs = System.currentTimeMillis()
                 )
+                jobs[jobId] = failedSnap
+                onJobUpdated(failedSnap)
                 emitEvent(jobId, JobEventType.STATE, "system", "Job failed (exit $rc)", status = JobStatus.FAILED)
             }
         } catch (e: Exception) {
             if (jobs[jobId]?.status != JobStatus.CANCELLING) {
-                jobs[jobId] = jobs[jobId]!!.copy(status = JobStatus.FAILED, exitCode = 1, finishedAtEpochMs = System.currentTimeMillis())
+                val errSnap = jobs[jobId]!!.copy(status = JobStatus.FAILED, exitCode = 1, finishedAtEpochMs = System.currentTimeMillis())
+                jobs[jobId] = errSnap
+                onJobUpdated(errSnap)
                 emitEvent(jobId, JobEventType.STATE, "stderr", e.message ?: "Build failed.", status = JobStatus.FAILED)
             }
         } finally {
@@ -679,6 +721,18 @@ internal class StandaloneBuildEngine(
             sb.append('\u0000')
         }
         return StandaloneUtils.sha256Hex(sb.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    private fun pruneFinishedJobs(maxRetainedTerminalJobs: Int = 20) {
+        val finished = jobs.values
+            .filter { it.status.isTerminal }
+            .sortedByDescending { it.finishedAtEpochMs ?: it.startedAtEpochMs }
+        if (finished.size <= maxRetainedTerminalJobs) return
+        for (evicted in finished.drop(maxRetainedTerminalJobs)) {
+            jobs.remove(evicted.id.value)
+            jobEvents.remove(evicted.id.value)
+            jobStreams.remove(evicted.id.value)
+        }
     }
 
     private fun emitEvent(

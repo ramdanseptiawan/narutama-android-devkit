@@ -723,13 +723,13 @@ private fun CloneHttpsDialog(
     var shallowClone by rememberSaveable { mutableStateOf(true) }
     val trimmedUrl = repoUrl.trim()
     val isSshUrl = trimmedUrl.startsWith("git@") || trimmedUrl.startsWith("ssh://")
-    val urlValidation = remember(trimmedUrl, isSshUrl) {
-        if (isSshUrl) {
-            if (trimmedUrl.contains(':') && trimmedUrl.length >= 12) Result.success(trimmedUrl)
-            else Result.failure(IllegalArgumentException("Enter a valid SSH URL (e.g. git@github.com:org/repo.git)."))
-        } else {
-            SafePathValidator.validateHttpsGitUrl(trimmedUrl)
-        }
+    val urlValidation = remember(trimmedUrl) {
+        SafePathValidator.validateGitCloneUrl(trimmedUrl)
+    }
+    val trimmedBranch = branch.trim()
+    val branchValidation = remember(trimmedBranch) {
+        if (trimmedBranch.isEmpty()) Result.success("")
+        else SafePathValidator.validateGitBranchName(trimmedBranch)
     }
     val host = if (isSshUrl) {
         trimmedUrl.removePrefix("git@").removePrefix("ssh://").substringBefore(':').substringBefore('/').lowercase()
@@ -777,6 +777,10 @@ private fun CloneHttpsDialog(
                     value = branch,
                     onValueChange = { branch = it },
                     label = { Text("Branch (optional)") },
+                    isError = trimmedBranch.isNotEmpty() && branchValidation.isFailure,
+                    supportingText = branchValidation.exceptionOrNull()?.message?.takeIf { trimmedBranch.isNotEmpty() }?.let { msg ->
+                        { Text(msg) }
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -841,7 +845,7 @@ private fun CloneHttpsDialog(
         },
         confirmButton = {
             Button(
-                enabled = urlValidation.isSuccess && !inProgress,
+                enabled = urlValidation.isSuccess && branchValidation.isSuccess && !inProgress,
                 onClick = {
                     onConfirm(
                         displayName,

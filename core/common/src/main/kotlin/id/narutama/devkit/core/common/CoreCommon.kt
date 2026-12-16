@@ -62,6 +62,8 @@ object SecretRedactor {
 object SafePathValidator {
     private val packageRegex = Regex("""^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$""")
     private val moduleRegex = Regex("""^:[a-zA-Z0-9_-]+(:[a-zA-Z0-9_-]+)*$""")
+    private val sshHostRegex = Regex("""^[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,}$""")
+    private val sshUserRegex = Regex("""^[A-Za-z0-9._-]+$""")
     private val reservedJavaKeywords = setOf(
         "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
         "const", "continue", "default", "do", "double", "else", "enum", "extends", "final",
@@ -173,6 +175,70 @@ object SafePathValidator {
         }
         return Result.success(trimmed)
     }
+
+    fun validateGitCloneUrl(rawUrl: String): Result<String> {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("-") || trimmed.any { it.isWhitespace() || it.code < 0x20 }) {
+            return Result.failure(IllegalArgumentException("Malformed Git repository URL."))
+        }
+        if (trimmed.startsWith("git@")) {
+            val remainder = trimmed.removePrefix("git@")
+            val colonIdx = remainder.indexOf(':')
+            if (colonIdx <= 0 || colonIdx == remainder.lastIndex) {
+                return Result.failure(IllegalArgumentException("Enter a valid SSH URL (e.g. git@github.com:org/repo.git)."))
+            }
+            val host = remainder.substring(0, colonIdx)
+            val repoPath = remainder.substring(colonIdx + 1).trimStart('/')
+            if (!sshHostRegex.matches(host) || repoPath.isEmpty() || repoPath.startsWith("-") || ".." in repoPath) {
+                return Result.failure(IllegalArgumentException("Enter a valid SSH hostname and repository path."))
+            }
+            return Result.success(trimmed)
+        }
+        if (trimmed.startsWith("ssh://")) {
+            val uri = runCatching { java.net.URI(trimmed) }.getOrNull()
+                ?: return Result.failure(IllegalArgumentException("Malformed SSH repository URL."))
+            val host = uri.host
+            val userInfo = uri.userInfo
+            val path = uri.rawPath?.trimStart('/').orEmpty()
+            if (host.isNullOrBlank() || !sshHostRegex.matches(host)) {
+                return Result.failure(IllegalArgumentException("SSH URL must specify a valid remote hostname."))
+            }
+            if (userInfo != null && (':' in userInfo || !sshUserRegex.matches(userInfo))) {
+                return Result.failure(IllegalArgumentException("Do not embed passwords or unsafe characters in SSH URLs."))
+            }
+            if (uri.port != -1 && uri.port !in 1..65535) {
+                return Result.failure(IllegalArgumentException("Invalid SSH port in repository URL."))
+            }
+            if (path.isEmpty() || path.startsWith("-") || ".." in path) {
+                return Result.failure(IllegalArgumentException("SSH URL must include a valid repository path."))
+            }
+            return Result.success(trimmed)
+        }
+        return validateHttpsGitUrl(trimmed)
+    }
+
+    fun validateGitBranchName(rawBranch: String): Result<String> {
+        val branch = rawBranch.trim()
+        if (branch.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Branch name cannot be empty."))
+        }
+        if (branch.length > 120 ||
+            branch.startsWith("-") ||
+            branch.startsWith("/") ||
+            branch.endsWith("/") ||
+            branch.endsWith(".") ||
+            branch.endsWith(".lock") ||
+            ".." in branch ||
+            "///" in branch ||
+            "//" in branch ||
+            "@{" in branch ||
+            branch == "@" ||
+            branch.any { ch -> ch.isWhitespace() || ch.code < 0x20 || ch in "~^:?*[\\" }
+        ) {
+            return Result.failure(IllegalArgumentException("Invalid Git branch name: '$rawBranch'."))
+        }
+        return Result.success(branch)
+    }
 }
 
 /**
@@ -205,10 +271,10 @@ object BuildDiagnosticClassifier {
         ),
         Rule(
             category = BuildErrorCategory.JDK_MISMATCH,
-            regex = Regex("""(?i)(Unsupported class file major version|Android Gradle plugin requires Java|JvmTarget|Inconsistent JVM-target compatibility)"""),
-            summary = "JDK version does not match the project's Android Gradle Plugin or Kotlin JVM target.",
-            confidence = 0.95f,
-            guidance = "Select JDK 17 (`agp87-api35-arm64`) for AGP 8.7.x projects, or switch to the JDK 21 profile if the project uses newer bytecode."
+            regex = Regex("""(?i)(supplied javaHome seems to be invalid|Supplied javaHome must be a valid directory|JavaHomeException|Java home supplied.*invalid|Cannot find a Java installation|Unsupported class file major version|Android Gradle plugin requires Java|JvmTarget|Inconsistent JVM-target compatibility)"""),
+            summary = "Gradle Java Home or JDK toolchain version mismatch.",
+            confidence = 0.96f,
+            guidance = "Remove hardcoded desktop `org.gradle.java.home` paths from `gradle.properties`, or set Gradle JDK to Automatic / JDK 17 / JDK 21 in Narutama Settings."
         ),
         Rule(
             category = BuildErrorCategory.SDK_MISSING,

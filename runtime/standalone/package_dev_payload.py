@@ -78,7 +78,7 @@ def package(args):
         for line in (data / "runtime-native.tsv").read_text(encoding="utf-8").splitlines():
             dest, file = line.split("\t", 1)
             mappings.append(("file", f"jdk/{dest}", file))
-        for command in ("java", "javac", "keytool", "jlink", "jmod"):
+        for command in ("java", "javac", "javadoc", "jar", "jarsigner", "javap", "jdeps", "keytool", "jlink", "jmod"):
             mappings.append(("exec", f"jdk/bin/{command}", "libnarutama_jvm_runner.so"))
         for toolchain in args.additional_jdk:
             extra_data = toolchain / "assets"
@@ -94,7 +94,7 @@ def package(args):
             for line in (extra_data / "runtime-native.tsv").read_text(encoding="utf-8").splitlines():
                 dest, file = line.split("\t", 1)
                 install_native((toolchain / "jniLibs/arm64-v8a" / file).read_bytes(), f"{prefix}/{dest}", "file")
-            for command in ("java", "javac", "keytool", "jlink", "jmod"):
+            for command in ("java", "javac", "javadoc", "jar", "jarsigner", "javap", "jdeps", "keytool", "jlink", "jmod"):
                 mappings.append(("exec", f"{prefix}/bin/{command}", "libnarutama_jvm_runner.so"))
         for command in ("aapt", "aapt2", "aidl", "dexdump", "split-select", "zipalign"):
             file = ("libnarutama_aapt2.so" if command == "aapt2" else

@@ -45,6 +45,34 @@ class CoreSecurityAndDiagnosticTest {
     }
 
     @Test
+    fun `validates git clone urls and branch names against option injection`() {
+        assertTrue(SafePathValidator.validateGitCloneUrl("https://github.com/org/repo.git").isSuccess)
+        assertTrue(SafePathValidator.validateGitCloneUrl("git@github.com:org/repo.git").isSuccess)
+        assertTrue(SafePathValidator.validateGitCloneUrl("ssh://git@gitlab.com:2222/org/repo.git").isSuccess)
+
+        assertTrue(SafePathValidator.validateGitCloneUrl("git@-oProxyCommand=evil.com:org/repo.git").isFailure)
+        assertTrue(SafePathValidator.validateGitCloneUrl("ssh://user:password@github.com/org/repo.git").isFailure)
+        assertTrue(SafePathValidator.validateGitCloneUrl("--upload-pack=evil").isFailure)
+        assertTrue(SafePathValidator.validateGitCloneUrl("git@github.com:../escape.git").isFailure)
+
+        assertTrue(SafePathValidator.validateGitBranchName("main").isSuccess)
+        assertTrue(SafePathValidator.validateGitBranchName("feature/java-home-fix").isSuccess)
+        assertTrue(SafePathValidator.validateGitBranchName("--upload-pack=/bin/sh").isFailure)
+        assertTrue(SafePathValidator.validateGitBranchName("refs/../evil").isFailure)
+        assertTrue(SafePathValidator.validateGitBranchName("branch.lock").isFailure)
+    }
+
+    @Test
+    fun `classifies gradle invalid javaHome errors as jdk mismatch`() {
+        val diags = BuildDiagnosticClassifier.classify(
+            listOf(
+                "org.gradle.internal.jvm.JavaHomeException: The supplied javaHome seems to be invalid. I cannot find the java executable. Tried location: /Applications/Android Studio.app/Contents/jbr/Contents/Home/bin/java"
+            )
+        )
+        assertEquals(listOf(BuildErrorCategory.JDK_MISMATCH), diags.map { it.category })
+    }
+
+    @Test
     fun `redacts api keys bearer tokens keystore passwords and url credentials`() {
         val raw = """
             Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload

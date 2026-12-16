@@ -8,21 +8,30 @@ import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
 import androidx.core.content.edit
 import id.narutama.devkit.core.model.Project
+import id.narutama.devkit.core.security.ArchiveSecurityValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.UUID
-import java.util.zip.ZipInputStream
 
 internal class ProjectStorage(private val context: Context, private val container: DevKitAppContainer) {
     private val folders = context.getSharedPreferences("project_folders", Context.MODE_PRIVATE)
     private val resolver get() = context.contentResolver
 
+    private fun stagingDirectoryFor(projectId: String): File {
+        val devkitHome = File(context.filesDir, "embedded-devkit").apply { mkdirs() }.canonicalFile
+        val importsRoot = File(devkitHome, "imports").apply { mkdirs() }
+        return File(importsRoot, projectId)
+    }
+
     suspend fun importFolder(tree: Uri): Project = withContext(Dispatchers.IO) {
+        container.prepareRuntime()
         val writable = try {
             resolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             true
@@ -39,7 +48,7 @@ internal class ProjectStorage(private val context: Context, private val containe
         }
         if (existing != null) return@withContext existing
         val projectId = UUID.randomUUID().toString()
-        val staging = File(context.filesDir, "embedded-devkit/imports/$projectId")
+        val staging = stagingDirectoryFor(projectId)
         check(staging.mkdirs()) { "Could not stage the selected folder." }
         try {
             copyFolder(tree, treeId, staging, mutableSetOf())
@@ -59,70 +68,38 @@ internal class ProjectStorage(private val context: Context, private val containe
     }
 
     suspend fun importZip(zipUri: Uri): Project = withContext(Dispatchers.IO) {
+        container.prepareRuntime()
         val rawName = resolver.query(zipUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.getString(0) else null
         } ?: "Imported Project"
         val displayName = rawName.removeSuffix(".zip").ifBlank { "Imported Project" }
         val projectId = UUID.randomUUID().toString()
-        val staging = File(context.filesDir, "embedded-devkit/imports/$projectId")
+        val staging = stagingDirectoryFor(projectId)
         check(staging.mkdirs()) { "Could not stage the selected ZIP archive." }
         val canonicalStaging = staging.canonicalFile
         try {
+            currentCoroutineContext().ensureActive()
             val stream = resolver.openInputStream(zipUri) ?: error("Could not read the selected ZIP file.")
-            var totalBytes = 0L
-            var entryCount = 0
-            val maxBytes = 256L * 1024L * 1024L
-            val maxEntries = 10_000
             stream.use { input ->
-                ZipInputStream(input).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        currentCoroutineContext().ensureActive()
-                        entryCount++
-                        require(entryCount <= maxEntries) { "ZIP archive exceeds the maximum file limit ($maxEntries)." }
-                        val entryName = entry.name.replace('\\', '/').trimStart('/')
-                        val segments = entryName.split('/').filter { it.isNotEmpty() }
-                        if (segments.isEmpty() || segments.any { it == "." || it == ".." || '\u0000' in it }) {
-                            error("ZIP archive contains an unsafe path: ${entry.name}")
-                        }
-                        if (segments.any { it in setOf(".git", ".gradle", "build", "local.properties", "__MACOSX") }) {
-                            zis.closeEntry()
-                            entry = zis.nextEntry
-                            continue
-                        }
-                        val outFile = File(canonicalStaging, segments.joinToString("/")).canonicalFile
-                        require(outFile.path.startsWith(canonicalStaging.path + File.separator)) {
-                            "Blocked Zip-Slip path traversal: ${entry.name}"
-                        }
-                        if (entry.isDirectory) {
-                            outFile.mkdirs()
-                        } else {
-                            outFile.parentFile?.mkdirs()
-                            outFile.outputStream().use { out ->
-                                val buf = ByteArray(8192)
-                                var read = zis.read(buf)
-                                while (read != -1) {
-                                    totalBytes += read
-                                    require(totalBytes <= maxBytes) { "ZIP archive exceeds the 256 MiB extraction safety limit." }
-                                    out.write(buf, 0, read)
-                                    read = zis.read(buf)
-                                }
-                            }
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
-                }
+                ArchiveSecurityValidator.extractValidatedZip(
+                    zipInput = input,
+                    stagingDir = canonicalStaging,
+                    maxEntries = 10_000,
+                    maxUncompressedBytes = 256L * 1024L * 1024L
+                )
             }
             // If ZIP wrapped everything in a single top-level directory, unwrap it cleanly.
-            val topChildren = canonicalStaging.listFiles().orEmpty()
+            val topChildren = canonicalStaging.listFiles()?.filterNot { it.name == "__MACOSX" }.orEmpty()
+            File(canonicalStaging, "__MACOSX").deleteRecursively()
             if (topChildren.size == 1 && topChildren[0].isDirectory) {
                 val inner = topChildren[0]
                 inner.listFiles().orEmpty().forEach { child ->
-                    child.renameTo(File(canonicalStaging, child.name))
+                    val target = File(canonicalStaging, child.name)
+                    Files.move(child.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
                 }
                 inner.delete()
             }
+            pruneExcludedImportPaths(canonicalStaging)
             try {
                 container.runtimeBackend.registerImportedFolder(projectId, displayName)
             } catch (_: IOException) {
@@ -133,18 +110,33 @@ internal class ProjectStorage(private val context: Context, private val containe
         }
     }
 
+    private fun pruneExcludedImportPaths(root: File) {
+        root.listFiles().orEmpty().forEach { child ->
+            if (child.name in EXCLUDED_IMPORT_NAMES) {
+                child.deleteRecursively()
+            } else if (child.isDirectory) {
+                pruneExcludedImportPaths(child)
+            }
+        }
+    }
+
     private suspend fun copyFolder(tree: Uri, id: String, target: File, visited: MutableSet<String>) {
         check(visited.add(id)) { "The selected provider returned a folder cycle." }
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
-        val entries = resolver.query(children, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
-            Document.COLUMN_MIME_TYPE), null, null, null)?.use { cursor ->
+        val entries = resolver.query(
+            children,
+            arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE),
+            null,
+            null,
+            null
+        )?.use { cursor ->
             buildList<Triple<String, String, String>> {
                 while (cursor.moveToNext()) add(Triple(cursor.getString(0), cursor.getString(1), cursor.getString(2)))
             }
         } ?: error("Could not read the selected project folder.")
         for ((childId, name, mime) in entries) {
             currentCoroutineContext().ensureActive()
-            if (name in setOf(".git", ".gradle", "build", "local.properties")) continue
+            if (name in EXCLUDED_IMPORT_NAMES) continue
             require(name.isNotEmpty() && name !in setOf(".", "..") && '/' !in name && '\\' !in name && '\u0000' !in name) {
                 "The selected folder contains an invalid file name."
             }
@@ -220,5 +212,9 @@ internal class ProjectStorage(private val context: Context, private val containe
             runCatching { DocumentsContract.deleteDocument(resolver, document) }
             throw e
         }
+    }
+
+    companion object {
+        private val EXCLUDED_IMPORT_NAMES = setOf(".git", ".gradle", "build", "local.properties", "__MACOSX")
     }
 }

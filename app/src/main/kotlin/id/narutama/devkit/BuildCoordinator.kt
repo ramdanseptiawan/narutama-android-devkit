@@ -53,6 +53,7 @@ internal class BuildCoordinator(private val context: Context, private val contai
     )
 
     private val backend get() = container.runtimeBackend
+    private val queueLock = Any()
     private val queue = ArrayDeque<Pending>()
     private val checkpoint = context.getSharedPreferences("active_build", Context.MODE_PRIVATE)
     private val buildHistoryPrefs = context.getSharedPreferences("build_phase_history", Context.MODE_PRIVATE)
@@ -75,8 +76,11 @@ internal class BuildCoordinator(private val context: Context, private val contai
             else -> task.displayTitle
         }
         val label = QueuedBuild(UUID.randomUUID().toString(), title, project.displayName)
-        queue.addLast(Pending(label, project, task, offline, install, signing, target, customTask))
-        publishQueue()
+        val pendingLabels = synchronized(queueLock) {
+            queue.addLast(Pending(label, project, task, offline, install, signing, target, customTask))
+            queue.map(Pending::label)
+        }
+        mutableState.update { it.copy(pending = pendingLabels) }
         startServiceIfNeeded()
     }
 
@@ -85,23 +89,42 @@ internal class BuildCoordinator(private val context: Context, private val contai
     }
 
     private fun startServiceIfNeeded() {
-        if (serviceRequested) return
+        val shouldStart = synchronized(queueLock) {
+            if (serviceRequested) false
+            else {
+                serviceRequested = true
+                true
+            }
+        }
+        if (!shouldStart) return
         try {
             ContextCompat.startForegroundService(context, Intent(context, BuildService::class.java))
-            serviceRequested = true
         } catch (e: IllegalStateException) {
+            synchronized(queueLock) { serviceRequested = false }
             mutableState.update { it.copy(message = e.message ?: "Open Narutama to start the build.") }
         }
     }
 
     fun remove(id: String) {
-        queue.removeAll { it.label.id == id }
-        publishQueue()
+        val pendingLabels = synchronized(queueLock) {
+            queue.removeAll { it.label.id == id }
+            queue.map(Pending::label)
+        }
+        mutableState.update { it.copy(pending = pendingLabels) }
     }
 
-    private fun publishQueue() = mutableState.update { it.copy(pending = queue.map(Pending::label)) }
+    private fun pollNextPending(): Pair<Pending, List<QueuedBuild>>? = synchronized(queueLock) {
+        if (queue.isEmpty()) null
+        else queue.removeFirst() to queue.map(Pending::label)
+    }
 
-    fun serviceStopped() { serviceRequested = false }
+    fun serviceStopped() {
+        val hasMoreWork = synchronized(queueLock) {
+            serviceRequested = false
+            queue.isNotEmpty()
+        }
+        if (hasMoreWork) startServiceIfNeeded()
+    }
 
     fun consumeMessage(message: String) = mutableState.update {
         if (it.message == message) it.copy(message = null) else it
@@ -147,9 +170,9 @@ internal class BuildCoordinator(private val context: Context, private val contai
             clearCheckpoint()
         }
 
-        while (queue.isNotEmpty()) {
-            val next = queue.removeFirst()
-            publishQueue()
+        while (true) {
+            val (next, remainingLabels) = pollNextPending() ?: break
+            mutableState.update { it.copy(pending = remainingLabels) }
             begin(next.project.displayName)
             onStarted(next.project.displayName)
             try {
