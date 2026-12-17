@@ -35,12 +35,14 @@ fun verifyStagedApk(file: File, artifact: Artifact) {
 object SecretRedactor {
     private val patterns: List<Pair<Regex, String>> = listOf(
         Regex("""(?i)(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/-]+=*""") to "$1[REDACTED_BEARER]",
+        Regex("""(?i)(Authorization\s*:\s*Basic\s+)[A-Za-z0-9+/]+=*""") to "$1[REDACTED_BASIC]",
         Regex("""(?i)(Bearer\s+)[A-Za-z0-9._~+/-]{16,}=*""") to "$1[REDACTED_TOKEN]",
         Regex("""\bsk-ant-[A-Za-z0-9_-]{12,}\b""") to "[REDACTED_ANTHROPIC_KEY]",
         Regex("""\bsk-(?:proj-)?[A-Za-z0-9_-]{16,}\b""") to "[REDACTED_OPENAI_KEY]",
         Regex("""\bAIza[0-9A-Za-z_-]{20,}\b""") to "[REDACTED_GOOGLE_API_KEY]",
         Regex("""\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b""") to "[REDACTED_GITHUB_TOKEN]",
         Regex("""\bgithub_pat_[A-Za-z0-9_]{20,}\b""") to "[REDACTED_GITHUB_PAT]",
+        Regex("""\bglpat-[A-Za-z0-9_.-]{16,}\b""") to "[REDACTED_GITLAB_PAT]",
         Regex("""(https?://)([^/\s:@]+):([^/\s@]+)@""") to "$1[REDACTED_USER]:[REDACTED_SECRET]@",
         Regex("""(?i)((?:storePassword|keyPassword|api[_-]?key|token|secret|password)\s*[=:]\s*)([^\s"']+|"[^"]*"|'[^']*')""") to "$1\"[REDACTED]\"",
         Regex("""(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----""") to "[REDACTED_PEM_PRIVATE_KEY]"

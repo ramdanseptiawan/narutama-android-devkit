@@ -582,7 +582,17 @@ data class GitCommitSummary(
 @Serializable
 data class GitBranchesInfo(
     val current: String,
-    val branches: List<String> = emptyList()
+    val branches: List<String> = emptyList(),
+    val hasRemotes: Boolean = false
+)
+
+data class GitRemoteBranch(val remote: String, val name: String) {
+    val displayName: String get() = "$remote/$name"
+}
+
+data class GitRemoteBranchesInfo(
+    val branches: List<GitRemoteBranch>,
+    val errors: List<String> = emptyList()
 )
 
 @Serializable
@@ -656,5 +666,10 @@ sealed class DevKitException(
         errorCode = "SECURITY_VIOLATION_403",
         message = reason,
         recoverable = false
+    )
+
+    class GitAuthenticationRequiredException(reason: String) : DevKitException(
+        errorCode = "GIT_AUTHENTICATION_REQUIRED",
+        message = reason
     )
 }

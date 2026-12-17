@@ -1,0 +1,54 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+def localDirs = [
+    System.getenv('NARUTAMA_LOCAL_MAVEN_CACHE'),
+    System.getenv('NARUTAMA_MAVEN_REPO'),
+].findAll { it != null && !it.trim().isEmpty() }
+ .collect { new File(it).canonicalFile }
+ .findAll { it.isDirectory() }
+ .unique()
+
+if (!localDirs.isEmpty()) {
+    def appendLocalRepos = { repos ->
+        localDirs.each { dir ->
+            def existing = repos.withType(MavenArtifactRepository).findAll { repo ->
+                repo.url?.scheme == 'file' && new File(repo.url).canonicalFile == dir
+            }
+            if (existing.isEmpty()) {
+                repos.maven {
+                    url = dir.toURI()
+                    metadataSources {
+                        gradleMetadata()
+                        mavenPom()
+                        artifact()
+                    }
+                }
+            } else {
+                // Older templates already declare the bundled repository before the remote ones.
+                existing.each { repo ->
+                    repos.remove(repo)
+                    repos.add(repo)
+                }
+            }
+        }
+    }
+
+    gradle.settingsEvaluated { settings ->
+        def pluginRepos = settings.pluginManagement.repositories
+        if (pluginRepos.isEmpty()) pluginRepos.gradlePluginPortal()
+        appendLocalRepos(pluginRepos)
+        appendLocalRepos(settings.dependencyResolutionManagement.repositories)
+    }
+
+    gradle.beforeProject { project ->
+        project.buildscript.configurations.getByName('classpath').incoming.beforeResolve {
+            appendLocalRepos(project.buildscript.repositories)
+        }
+    }
+
+    gradle.projectsEvaluated {
+        gradle.rootProject.allprojects { project ->
+            if (!project.repositories.isEmpty()) appendLocalRepos(project.repositories)
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# V1.0 Compatibility Policy & Support Matrix
+# Developer Preview Compatibility Policy & Support Matrix
 
 Narutama follows an **Honest Compatibility Policy**: capabilities are labeled `Verified`, `Candidate`, `Experimental`, `Untested`, or `Unavailable` based on actual runtime verification—never marketing assumptions.
 
@@ -16,3 +16,9 @@ Narutama follows an **Honest Compatibility Policy**: capabilities are labeled `V
 | Standalone Embedded Runtime | ARM64 APK with embedded payload | **Candidate** | Runs the Kotlin backend in the app process. Build, shell and CLI child processes share the app UID. |
 
 The standalone generator uses the primary profile for new Compose and Java/XML projects. Their historical template IDs stay stable. A project's existing Gradle files determine its build requirements.
+
+
+Promote a runtime profile to **Verified** after retaining the APK or payload digest, Android build fingerprint, ABI, page size, fixture revision, and passing [ARM64 device evidence](device-validation.md). Track each tested combination and date. Keep 4 KiB and 16 KiB device results separate.
+
+
+The primary profile passed the [device smoke suite](device-validation.md) on a Galaxy S23 Ultra with 4 KiB pages and an Android 15 ARM64 emulator with 16 KiB pages using the recorded, release-seeded payload. These runs cover the Java/XML and Compose fixtures, PTY, and signed APK/AAB generation. The physical run also covers cancellation and rebuilding.

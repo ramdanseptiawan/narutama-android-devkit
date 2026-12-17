@@ -11,7 +11,9 @@ import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.model.DevKitException
 import id.narutama.devkit.core.model.StandaloneGateCheck
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
+import java.net.URI
 import java.io.File
 import java.io.InputStream
 import java.security.KeyStore
@@ -101,9 +103,9 @@ class KeystorePairingVault(
 /**
  * Keystore-backed Git HTTPS Personal Access Token (PAT) & Ed25519 SSH key manager (IDE-06).
  * Tokens are stored encrypted via Android Keystore AES-256-GCM and supplied to `git`
- * exclusively through an ephemeral `GIT_ASKPASS` helper — never persisted in `.git/config`.
+ * through repository-scoped HTTPS configuration in the Git process environment.
  */
-class GitCredentialVault(private val context: Context) {
+class GitCredentialVault(private val context: Context, private val browserAuth: GitBrowserAuth? = null) {
     private val patVault = KeystorePairingVault(
         context = context,
         keyAlias = "narutama_git_pat_aes256",
@@ -132,13 +134,9 @@ class GitCredentialVault(private val context: Context) {
         val clean = token.trim()
         if (clean.isEmpty()) return
         patVault.storeToken("pat_$host", clean)
-        patVault.storeToken("pat_default", clean)
     }
 
-    fun readPatForUrl(urlOrHost: String?): String? {
-        val host = urlOrHost?.let { normalizeHost(it) }
-        return (host?.let { patVault.readToken("pat_$it") }) ?: patVault.readToken("pat_default")
-    }
+    private fun readPatForUrl(url: String): String? = patVault.readToken("pat_${normalizeHost(url)}")
 
     fun revokePatForHost(urlOrHost: String) {
         patVault.revokeToken("pat_${normalizeHost(urlOrHost)}")
@@ -147,38 +145,29 @@ class GitCredentialVault(private val context: Context) {
     fun readSshPublicKey(): String? =
         sshPublicKeyFile.takeIf { it.isFile }?.readText(Charsets.UTF_8)?.trim()?.takeIf { it.isNotEmpty() }
 
-    fun ensureAskPassScript(stateDir: File, bashPath: String): File {
-        val script = File(stateDir, "narutama-git-askpass.sh")
-        val shell = if (File(bashPath).isFile) bashPath else "/system/bin/sh"
-        val content = """
-            #!$shell
-            case "$1" in
-              *Username*|*username*) echo "oauth2" ;;
-              *) echo "${'$'}NARUTAMA_GIT_PAT" ;;
-            esac
-        """.trimIndent() + "\n"
-        if (!script.isFile || script.readText() != content) {
-            script.writeText(content)
-            script.setReadable(true, true)
-            script.setExecutable(true, true)
-        }
-        return script
-    }
-
     fun buildGitAuthEnv(
         remoteUrl: String?,
         explicitToken: String?,
-        stateDir: File,
-        bashPath: String,
-        sshBinaryPath: String?
+        sshBinaryPath: String?,
+        forPush: Boolean = false
     ): Map<String, String> {
         val env = linkedMapOf<String, String>()
         env["GIT_TERMINAL_PROMPT"] = "0"
-        val token = explicitToken?.trim()?.takeIf { it.isNotEmpty() } ?: readPatForUrl(remoteUrl)
-        if (!token.isNullOrEmpty()) {
-            val askPass = ensureAskPassScript(stateDir, bashPath)
-            env["GIT_ASKPASS"] = askPass.absolutePath
-            env["NARUTAMA_GIT_PAT"] = token
+        val httpsRemote = remoteUrl?.let(::gitHttpsAuthUri)
+        if (httpsRemote != null) {
+            val enteredPat = explicitToken?.trim()?.takeIf(String::isNotEmpty)
+            val provider = GitOAuthProvider.forHost(httpsRemote.host)
+                ?.takeIf { httpsRemote.port == -1 || httpsRemote.port == 443 }
+            val canUseOAuth = provider != null && !(forPush && provider == GitOAuthProvider.GITLAB)
+            val oauthToken = if (enteredPat == null && canUseOAuth && provider != null) {
+                browserAuth?.accessToken(provider)
+            } else null
+            val token = enteredPat ?: oauthToken ?: readPatForUrl(httpsRemote.host)
+            if (token == null && forPush && provider == GitOAuthProvider.GITLAB && browserAuth?.hasSession(provider) == true) {
+                error("GitLab browser sign-in grants read access. Enter a PAT with write_repository to push.")
+            }
+            val username = if (oauthToken != null && provider != null) provider.gitUsername else "oauth2"
+            env.putAll(gitHttpsAuthConfig(httpsRemote, token, username))
         }
         if (sshPrivateKeyFile.isFile) {
             val sshBin = sshBinaryPath?.takeIf { File(it).isFile } ?: "ssh"
@@ -191,6 +180,22 @@ class GitCredentialVault(private val context: Context) {
 
     private fun shellSingleQuote(value: String): String =
         "'" + value.replace("'", "'\"'\"'") + "'"
+}
+
+internal fun gitHttpsAuthUri(url: String): URI? =
+    runCatching { URI(url) }.getOrNull()?.takeIf {
+        it.scheme.equals("https", ignoreCase = true) &&
+            it.host != null && it.rawUserInfo == null && it.rawQuery == null && it.rawFragment == null
+    }
+
+internal fun gitHttpsAuthConfig(remote: URI, token: String?, username: String = "oauth2"): Map<String, String> {
+    if (token.isNullOrBlank()) return emptyMap()
+    return mapOf(
+        "GIT_CONFIG_COUNT" to "1",
+        "GIT_CONFIG_KEY_0" to "http.${remote.toASCIIString().trimEnd('/')}.extraHeader",
+        "GIT_CONFIG_VALUE_0" to "Authorization: ${Credentials.basic(username, token, Charsets.UTF_8)}",
+        "GIT_TRACE_REDACT" to "1"
+    )
 }
 
 /**

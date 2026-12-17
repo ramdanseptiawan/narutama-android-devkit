@@ -19,6 +19,12 @@ val localProps = Properties().apply {
     val file = rootProject.file("local.properties")
     if (file.isFile) file.inputStream().use(::load)
 }
+fun oauthClientId(property: String): String {
+    val value = (providers.gradleProperty(property).orNull ?: localProps.getProperty(property)).orEmpty().trim()
+    require(value.matches(Regex("[A-Za-z0-9_-]*"))) { "Invalid OAuth client ID in $property" }
+    return "\"$value\""
+}
+
 val defaultPayloadUrl = providers.gradleProperty("narutamaEmbeddedPayloadUrl").orNull
     ?: "https://github.com/ramdanseptiawan/narutama-android-devkit/releases/download/runtime-payload-v1/narutama-arm64-payload-v1.zip"
 val defaultPayloadSha256 = providers.gradleProperty("narutamaEmbeddedPayloadSha256").orNull
@@ -174,10 +180,17 @@ android {
         versionCode = 100
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "GITHUB_OAUTH_CLIENT_ID", oauthClientId("narutamaGitHubOAuthClientId"))
+        buildConfigField("String", "GITLAB_OAUTH_CLIENT_ID", oauthClientId("narutamaGitLabOAuthClientId"))
         ndk { abiFilters.add("arm64-v8a") }
     }
 
     buildTypes {
+        if (providers.gradleProperty("narutamaValidationInstall").orNull == "true") {
+            debug {
+                applicationIdSuffix = ".validation"
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -197,6 +210,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -19,10 +20,47 @@ SYSTEM_LIBRARIES = {
 
 
 def write_payload_version(assets, native):
+    archive_path = assets / "payload.zip"
+    mappings_path = assets / "native.tsv"
     digest = hashlib.sha256()
-    for path in [assets / "payload.zip", assets / "native.tsv", *sorted(native.glob("*.so"))]:
+    artifact_hashes = {}
+    for path in [archive_path, mappings_path, *sorted(native.glob("*.so"))]:
         with path.open("rb") as stream:
-            digest.update(hashlib.file_digest(stream, "sha256").digest())
+            checksum = hashlib.file_digest(stream, "sha256")
+        digest.update(checksum.digest())
+        artifact_hashes[path.name] = checksum.hexdigest()
+
+    components = {}
+    def record(path, checksum):
+        parts = path.split("/")
+        group = "/".join(parts[:2]) if parts[0] in {"jdks", "agents"} else parts[0]
+        components.setdefault(group, {})[path] = checksum
+
+    with zipfile.ZipFile(archive_path) as archive:
+        for entry in archive.infolist():
+            if not entry.is_dir():
+                with archive.open(entry) as stream:
+                    record(entry.filename, hashlib.file_digest(stream, "sha256").hexdigest())
+
+    for line in mappings_path.read_text(encoding="utf-8").splitlines():
+        _, destination, filename = line.split("\t")
+        record(destination, artifact_hashes[filename])
+
+    manifest = {
+        "schemaVersion": 1,
+        "payloadVersion": digest.hexdigest(),
+        "abi": "arm64-v8a",
+        "artifacts": artifact_hashes,
+        "components": [
+            {
+                "path": group,
+                "fileCount": len(files),
+                "sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest(),
+            }
+            for group, files in sorted(components.items())
+        ],
+    }
+    (assets / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     (assets / "version").write_text(digest.hexdigest(), encoding="ascii")
 
 
@@ -65,7 +103,8 @@ def package(args):
         maven_archive = data / "android-maven-data.zip"
         if args.seed_maven and maven_archive.is_file():
             add_archive(payload, maven_archive, "maven")
-        payload.write(Path(__file__).with_name("offline-maven.gradle"), "gradle-support/offline-maven.gradle")
+        maven_init = Path(__file__).resolve().parents[2] / "core/runtime-termux/src/main/resources/narutama/offline-maven.gradle"
+        payload.write(maven_init, "gradle-support/offline-maven.gradle")
         if args.sqlite_jdbc_android:
             install_native(args.sqlite_jdbc_android.read_bytes(), "gradle-support/libsqlitejdbc.so", "file",
                            "libnarutama_sqlite_jdbc.so")

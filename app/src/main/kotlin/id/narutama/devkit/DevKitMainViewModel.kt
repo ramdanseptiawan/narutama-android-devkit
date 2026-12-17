@@ -28,6 +28,8 @@ import id.narutama.devkit.core.model.GitBranchesInfo
 import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
+import id.narutama.devkit.core.model.GitRemoteBranch
+import id.narutama.devkit.core.model.GitRemoteBranchesInfo
 import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.WirelessAdbSummary
@@ -69,6 +71,7 @@ import id.narutama.devkit.core.runtimetermux.mcp.McpGitStatusSnapshot
 import id.narutama.devkit.core.runtimetermux.mcp.McpProjectModelSnapshot
 import id.narutama.devkit.core.security.CompanionPackInspection
 import id.narutama.devkit.core.security.CompanionToolingPackVerifier
+import id.narutama.devkit.core.security.GitLabAuthorization
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -87,6 +90,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 
 data class DebugApkInstall(val intent: Intent, val packageName: String, val stagedFile: File)
@@ -118,6 +122,7 @@ data class DevKitUiState(
     val statusSnackbarMessage: String? = null,
     val cloneInProgress: Boolean = false,
     val cloneError: String? = null,
+    val gitLabCloneSignInPending: Boolean = false,
     val doctorReport: DoctorReport? = null,
     val profiles: List<ToolchainProfile> = emptyList(),
     val buildJdkVersions: List<Int> = emptyList(),
@@ -136,6 +141,8 @@ data class DevKitUiState(
     val gitStatus: GitStatus? = null,
     val gitDiff: GitDiff? = null,
     val gitBranches: GitBranchesInfo? = null,
+    val gitRemoteBranches: GitRemoteBranchesInfo? = null,
+    val gitRemoteBranchesLoading: Boolean = false,
     val gitCommits: List<GitCommitSummary> = emptyList(),
     val gitCheckpoints: List<GitCheckpoint> = emptyList(),
     val gitStashes: List<GitStashEntry> = emptyList(),
@@ -176,6 +183,9 @@ class DevKitMainViewModel(
     private var runtimeStartup: Job? = null
     private var ptyRefreshJob: Job? = null
     private var searchJob: Job? = null
+    private var pendingGitLabClone: PendingGitLabClone? = null
+    private var remoteBranchRequest = 0
+    private var branchCheckout: Job? = null
     private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
     private val projectSymbolIndex = ProjectSymbolIndex()
     private val localMcpServer by lazy {
@@ -410,6 +420,7 @@ class DevKitMainViewModel(
     private fun DevKitUiState.withWorkspace(project: Project?): DevKitUiState {
         if (activeProject?.id == project?.id) return copy(activeProject = project)
         openFileJob?.cancel()
+        remoteBranchRequest += 1
         activeProject?.let { inactiveProjectEditors[it.id] = ProjectEditor(openEditorTabs, activeEditorTabPath) }
         val editor = project?.let { inactiveProjectEditors.remove(it.id) }
         return copy(
@@ -429,6 +440,8 @@ class DevKitMainViewModel(
             gitStatus = null,
             gitDiff = null,
             gitBranches = null,
+            gitRemoteBranches = null,
+            gitRemoteBranchesLoading = false,
             gitCommits = emptyList(),
             searchResults = emptyList(),
             searchInProgress = false,
@@ -994,13 +1007,90 @@ class DevKitMainViewModel(
     }
 
     fun checkoutGitBranch(branch: String, create: Boolean) {
+        val message = if (create) "Created and switched to '$branch'." else "Switched to branch '$branch'."
+        switchGitBranch(message) { projectId -> backend.gitCheckoutBranch(projectId, branch, create) }
+    }
+
+    fun checkoutGitRemoteBranch(branch: GitRemoteBranch) {
+        switchGitBranch("Switched to '${branch.name}', tracking '${branch.displayName}'.") { projectId ->
+            backend.gitCheckoutRemoteBranch(projectId, branch)
+        }
+    }
+
+    private fun switchGitBranch(message: String, checkout: suspend (String) -> GitStatus) {
         val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitCheckoutBranch(proj.id, branch, create)
+        if (branchCheckout?.isActive == true) return
+        branchCheckout = viewModelScope.launch {
+            try {
+                editorWrites.withLock { checkout(proj.id) }
                 refreshGitAndTree(proj.id)
-                postMessage(if (create) "Created and switched to '$branch'." else "Switched to branch '$branch'.")
-            }.onFailure { postMessage("Branch switch failed: ${it.message}") }
+                refreshEditorTabsAfterCheckout(proj.id)
+                postMessage(message)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                postMessage("Branch switch failed: ${failure.message}")
+            }
+        }
+    }
+
+    private suspend fun refreshEditorTabsAfterCheckout(projectId: String) = editorWrites.withLock {
+        val state = _uiState.value
+        if (state.activeProject?.id != projectId) return@withLock
+        val paths = state.workspaceFilesFlat.asSequence()
+            .filterNot { it.isDirectory }.map { it.relativePath }.toSet()
+        for (tab in state.openEditorTabs) {
+            if (_uiState.value.activeProject?.id != projectId) return@withLock
+            val path = tab.relativePath
+            if (path !in paths) {
+                val current = _uiState.value.openEditorTabs.firstOrNull { it.relativePath == path }
+                if (current?.isDirty == false) removeActiveTab(path)
+                continue
+            }
+            val snapshot = try {
+                backend.readFile(projectId, path)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: Exception) {
+                continue
+            }
+            updateEditorTabs(projectId) { tabs ->
+                tabs.map { current ->
+                    when {
+                        current.relativePath != path -> current
+                        current.isDirty -> current.copy(
+                            conflictExternalRevision = snapshot.revision.takeIf { it != current.baseRevision }
+                        )
+                        else -> current.copy(
+                            content = snapshot.content,
+                            baseRevision = snapshot.revision,
+                            isReadOnly = snapshot.isBinary || snapshot.isReadOnlyLargeFile,
+                            conflictExternalRevision = null
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun loadGitRemoteBranches() {
+        val proj = _uiState.value.activeProject ?: return
+        if (_uiState.value.gitRemoteBranchesLoading) return
+        val request = ++remoteBranchRequest
+        _uiState.update { it.copy(gitRemoteBranchesLoading = true) }
+        viewModelScope.launch {
+            val result = try {
+                backend.gitRemoteBranches(proj.id)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                GitRemoteBranchesInfo(emptyList(), listOf(SecretRedactor.redact(failure.message ?: "Could not load remote branches.")))
+            }
+            _uiState.update {
+                if (remoteBranchRequest == request && it.activeProject?.id == proj.id) {
+                    it.copy(gitRemoteBranches = result, gitRemoteBranchesLoading = false)
+                } else it
+            }
         }
     }
 
@@ -1071,18 +1161,23 @@ class DevKitMainViewModel(
         }
     }
 
+    private data class CloneRequest(val name: String, val url: String, val branch: String?, val shallow: Boolean)
+
+    private class PendingGitLabClone(val request: CloneRequest, val authorization: GitLabAuthorization)
+
     fun cloneHttpsProject(name: String, url: String, branch: String?, accessToken: String?, shallow: Boolean = true) {
-        if (_uiState.value.cloneInProgress) return
+        if (_uiState.value.cloneInProgress || pendingGitLabClone != null) return
+        val request = CloneRequest(name, url, branch, shallow)
         _uiState.update { it.copy(cloneInProgress = true, cloneError = null) }
         viewModelScope.launch {
             try {
-                val cloned = backend.cloneHttpsProject(name, url, "agp90-api36-arm64", branch, accessToken, shallow)
-                val projects = backend.listProjects()
-                _uiState.update { it.copy(projects = projects) }
-                openProjectInIde(cloned)
-                postMessage("Cloned '${cloned.displayName}' in Read-Only Untrusted mode (SEC-01).")
+                performClone(request, accessToken)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: DevKitException.GitAuthenticationRequiredException) {
+                if (!accessToken.isNullOrBlank() || !beginGitLabCloneSignIn(request)) {
+                    _uiState.update { it.copy(cloneError = e.message) }
+                }
             } catch (e: Exception) {
                 _uiState.update { it.copy(cloneError = e.message ?: "Clone failed.") }
             } finally {
@@ -1091,8 +1186,57 @@ class DevKitMainViewModel(
         }
     }
 
+    private suspend fun performClone(request: CloneRequest, accessToken: String?) {
+        val cloned = backend.cloneHttpsProject(
+            request.name, request.url, "agp90-api36-arm64", request.branch, accessToken, request.shallow
+        )
+        val projects = backend.listProjects()
+        _uiState.update { it.copy(projects = projects) }
+        openProjectInIde(cloned)
+        postMessage("Cloned '${cloned.displayName}' in Read-Only Untrusted mode (SEC-01).")
+    }
+
+    private fun beginGitLabCloneSignIn(request: CloneRequest): Boolean {
+        val remote = runCatching { URI(request.url) }.getOrNull() ?: return false
+        if (!remote.scheme.equals("https", ignoreCase = true) || !remote.host.equals("gitlab.com", ignoreCase = true) ||
+            remote.rawUserInfo != null || (remote.port != -1 && remote.port != 443)
+        ) return false
+        val authorization = container.gitBrowserAuth.beginGitLabAuthorization() ?: return false
+        pendingGitLabClone = PendingGitLabClone(request, authorization)
+        _uiState.update { it.copy(gitLabCloneSignInPending = true) }
+        try {
+            appContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authorization.browserUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (_: android.content.ActivityNotFoundException) {
+            pendingGitLabClone = null
+            _uiState.update { it.copy(gitLabCloneSignInPending = false, cloneError = "Could not open a browser for GitLab sign-in.") }
+        }
+        return true
+    }
+
+    fun completeGitLabCloneSignIn(callback: String) {
+        val pending = pendingGitLabClone ?: return
+        if (!pending.authorization.acceptsCallback(callback)) return
+        pendingGitLabClone = null
+        _uiState.update { it.copy(gitLabCloneSignInPending = false, cloneInProgress = true, cloneError = null) }
+        viewModelScope.launch {
+            try {
+                container.gitBrowserAuth.completeGitLabAuthorization(pending.authorization, callback)
+                performClone(pending.request, accessToken = null)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(cloneError = e.message ?: "GitLab sign-in failed.") }
+            } finally {
+                _uiState.update { it.copy(cloneInProgress = false) }
+            }
+        }
+    }
+
     fun resetCloneError() {
-        _uiState.update { it.copy(cloneError = null) }
+        pendingGitLabClone = null
+        _uiState.update { it.copy(cloneError = null, gitLabCloneSignInPending = false) }
     }
 
     fun prepareProjectZipExport(project: Project) {

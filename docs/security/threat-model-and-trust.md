@@ -20,3 +20,16 @@
 - **Git Clone Exploitation**: Managed clone permits `https://` only, rejecting `ext::`, `file://`, leading-dash options, and embedded URL credentials.
 - **Terminal Escape Injection**: Clean-room `VtAnsiTerminalBuffer` strips and counts `OSC 52` clipboard read/write escapes and warns before multiline shell pastes.
 - **Secret Leakage**: `SecretRedactor` scrubs Bearer tokens, OpenAI/Anthropic/Google/GitHub keys, PEM keys, URL userinfo, and keystore password properties prior to log export or AI error forwarding.
+
+
+## 3. Standalone execution and signing
+
+- The standalone backend requires execution trust before starting Gradle, a shell, or an agent terminal. Managed Gradle, Git, and runtime probes pass explicit toolchain environment variables and a small set of inherited Android runtime paths. This reduces accidental credential inheritance. Processes with the app UID retain the access described above.
+- Keep production signing keys outside project directories and agent workspaces. App-managed signing runs after Gradle, passes passwords only to the signer, and stages the key temporarily in app-private storage. Narutama removes the file when signing ends and checks for leftover signing files during runtime initialization. A signed APK or AAB is published to the artifact list only after verification.
+- Project-configured Gradle signing gives the build scripts access to any signing inputs you configure. Use a trusted build and keep production keys on a dedicated signing machine when a workspace or running agent cannot be trusted with those keys.
+
+## 4. Runtime isolation investigation
+
+A service with `android:isolatedProcess="true"` has a separate UID and communicates through the Service API. A prototype must prove that it can start the packaged executables, consume explicitly brokered inputs, and produce APKs without broad filesystem grants. Directly reusing the current private workspaces, caches, and network configuration would require a new storage and transport design. [Android service manifest reference](https://developer.android.com/guide/topics/manifest/service-element)
+
+A separately installed runtime companion could own the projects and build caches under its own UID. Use authenticated Binder calls and narrowly scoped input/output transfers. Keep credential storage and signing in the host. Test cold and offline builds, cancellation, migration, and Android 12 through the target OS range before choosing a boundary. A companion isolates host credentials from the runtime UID only if IPC and file access enforce that boundary. Workspaces inside one companion still share its UID.

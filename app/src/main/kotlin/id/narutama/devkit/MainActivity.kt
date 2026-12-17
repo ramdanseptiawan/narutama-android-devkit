@@ -143,6 +143,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
+        handleGitLabOAuthCallback(intent)
         installingPackage = savedInstanceState?.getString("installingPackage")
         installAwaitingPermission = if (Build.VERSION.SDK_INT >= 33) {
             savedInstanceState?.getParcelable("installAwaitingPermission", Intent::class.java)
@@ -189,9 +190,25 @@ class MainActivity : ComponentActivity() {
                 themeMode = uiState.preferences.themeMode,
                 hapticsEnabled = uiState.preferences.hapticsEnabled
             ) {
-                NarutamaAdaptiveAppShell(uiState = uiState, vm = vm)
+                NarutamaAdaptiveAppShell(
+                    uiState = uiState,
+                    vm = vm,
+                    gitBrowserAuth = (application as NarutamaApplication).container.gitBrowserAuth
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleGitLabOAuthCallback(intent)
+    }
+
+    private fun handleGitLabOAuthCallback(intent: Intent) {
+        if (intent.action != ACTION_GITLAB_OAUTH_CALLBACK) return
+        val callback = intent.dataString ?: return
+        intent.data = null
+        vm.completeGitLabCloneSignIn(callback)
     }
 
     private fun launchDebugInstaller(installer: Intent) {
@@ -221,7 +238,8 @@ private data class SigningTarget(val task: BuildTask, val offline: Boolean, val 
 @Composable
 fun NarutamaAdaptiveAppShell(
     uiState: DevKitUiState,
-    vm: DevKitMainViewModel
+    vm: DevKitMainViewModel,
+    gitBrowserAuth: id.narutama.devkit.core.security.GitBrowserAuth? = null
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val buildOptions = uiState.preferences.buildOptions(uiState.telemetry.availableRamMiB)
@@ -598,12 +616,14 @@ fun NarutamaAdaptiveAppShell(
                         errorBanner = null,
                         cloneInProgress = uiState.cloneInProgress,
                         cloneError = uiState.cloneError,
+                        gitLabCloneSignInPending = uiState.gitLabCloneSignInPending,
                         telemetry = uiState.telemetry,
                         runtimeMode = uiState.activeRuntimeMode,
                         lowResourceMode = uiState.preferences.lowResourceMode,
                         contentPadding = listContentPadding,
                         onCreateTemplate = vm::createTemplateProject,
                         onCloneHttps = vm::cloneHttpsProject,
+                        gitBrowserAuth = gitBrowserAuth,
                         sshPublicKey = uiState.sshPublicKey,
                         onEnsureSshKey = vm::ensureEd25519SshKey,
                         onResetCloneError = vm::resetCloneError,
@@ -663,6 +683,8 @@ fun NarutamaAdaptiveAppShell(
                         gitStatus = uiState.gitStatus,
                         gitDiff = uiState.gitDiff,
                         gitBranches = uiState.gitBranches,
+                        gitRemoteBranches = uiState.gitRemoteBranches,
+                        gitRemoteBranchesLoading = uiState.gitRemoteBranchesLoading,
                         gitCommits = uiState.gitCommits,
                         gitCheckpoints = uiState.gitCheckpoints,
                         gitStashes = uiState.gitStashes,
@@ -744,6 +766,8 @@ fun NarutamaAdaptiveAppShell(
                         onDiscardFileGit = vm::discardGitFile,
                         onCommitGit = vm::commitGit,
                         onCheckoutBranchGit = vm::checkoutGitBranch,
+                        onLoadRemoteBranches = vm::loadGitRemoteBranches,
+                        onCheckoutRemoteBranch = vm::checkoutGitRemoteBranch,
                         onPullGit = vm::pullGit,
                         onPushGit = vm::pushGit,
                         onSelectTheme = vm::setThemeMode,

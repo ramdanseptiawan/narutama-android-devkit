@@ -21,7 +21,7 @@ jobs:
       - uses: android-actions/setup-android@v4
       - run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
       - uses: gradle/actions/setup-gradle@v6
-      - run: ./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug --continue
+      - run: ./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug :app:compileDebugAndroidTestKotlin --continue
 
   bridge:
     runs-on: ubuntu-latest

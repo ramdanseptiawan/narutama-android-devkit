@@ -15,13 +15,15 @@ import id.narutama.devkit.core.runtimetermux.DeviceTelemetryReader
 import id.narutama.devkit.core.runtimetermux.adb.LocalWirelessAdbManager
 import id.narutama.devkit.core.runtimetermux.standalone.StandaloneRuntimeBackend
 import id.narutama.devkit.core.security.GitCredentialVault
+import id.narutama.devkit.core.security.GitBrowserAuth
 import id.narutama.devkit.core.security.KeystorePairingVault
 
 class DevKitAppContainer(application: Application) {
     val database = NarutamaDatabase(application)
     val preferencesRepository = DevKitPreferencesRepository(application)
     val pairingVault = KeystorePairingVault(application)
-    val gitCredentialVault = GitCredentialVault(application)
+    val gitBrowserAuth = GitBrowserAuth(application, BuildConfig.GITHUB_OAUTH_CLIENT_ID, BuildConfig.GITLAB_OAUTH_CLIENT_ID)
+    val gitCredentialVault = GitCredentialVault(application, gitBrowserAuth)
     val telemetryReader = DeviceTelemetryReader(application)
     val exportAndInstaller = WorkspaceExportAndInstaller(application)
     internal val builds by lazy { BuildCoordinator(application, this) }

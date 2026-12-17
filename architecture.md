@@ -201,7 +201,7 @@ This satisfies Android 10–16 SELinux W^X (`apk_data_file` / `system_lib_file` 
 
 ### 6.1 Offline-First Auto-Warm Pipeline (`StandaloneBuildEngine`)
 
-1. **Repository Injection (`offline-maven.gradle`):** Prepends two local Maven directories ahead of `google()`, `mavenCentral()`, and `gradlePluginPortal()` across `pluginManagement`, `dependencyResolutionManagement`, and project `buildscript` blocks:
+1. **Repository Injection (`offline-maven.gradle`):** Appends two fallback Maven directories after the project's repositories. Gradle can resolve a module from its original repository or Gradle cache before trying metadata from the local bundle:
    - `NARUTAMA_LOCAL_MAVEN_CACHE` (`$home/cache/maven`) — mutable local mirror persisted across clean builds.
    - `NARUTAMA_MAVEN_REPO` (`$toolchain/maven`) — read-only pre-seeded AndroidX/Compose/AGP Maven bundle.
 2. **SQLite Native Patch (`android-sqlite.gradle`):** Injects ARM64 `libsqlitejdbc.so` (`NARUTAMA_SQLITE_NATIVE_336`) into KSP, KAPT, and `JavaCompile` worker JVMs so Room schema verification succeeds on Android ARM64 hosts.

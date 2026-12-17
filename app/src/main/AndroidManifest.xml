@@ -49,6 +49,23 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".GitLabOAuthCallbackActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="id.narutama.devkit.standalone"
+                    android:host="git-oauth"
+                    android:path="/gitlab" />
+            </intent-filter>
+        </activity>
+
         <service android:name=".BuildService" android:exported="false"
             android:foregroundServiceType="specialUse" android:stopWithTask="false">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

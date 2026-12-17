@@ -10,6 +10,8 @@ import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.FileRevision
 import id.narutama.devkit.core.model.FileSnapshot
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitRemoteBranch
+import id.narutama.devkit.core.model.GitRemoteBranchesInfo
 import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
@@ -126,6 +128,9 @@ interface RuntimeBackend {
     suspend fun gitCommit(projectId: String, message: String): GitStatus
     suspend fun gitBranches(projectId: String): GitBranchesInfo = GitBranchesInfo("main", listOf("main"))
     suspend fun gitCheckoutBranch(projectId: String, branch: String, create: Boolean = false): GitStatus = gitStatus(projectId)
+    suspend fun gitRemoteBranches(projectId: String): GitRemoteBranchesInfo = GitRemoteBranchesInfo(emptyList())
+    suspend fun gitCheckoutRemoteBranch(projectId: String, branch: GitRemoteBranch): GitStatus =
+        throw UnsupportedOperationException("This runtime cannot check out remote branches.")
     suspend fun gitLog(projectId: String, limit: Int = 25): List<GitCommitSummary> = emptyList()
     suspend fun gitPull(projectId: String): GitStatus = gitStatus(projectId)
     suspend fun gitPush(projectId: String): GitStatus = gitStatus(projectId)

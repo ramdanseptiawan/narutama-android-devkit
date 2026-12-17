@@ -37,10 +37,13 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,6 +68,13 @@ import id.narutama.devkit.core.model.Project
 import id.narutama.devkit.core.model.ProjectTemplate
 import id.narutama.devkit.core.model.RuntimeMode
 import id.narutama.devkit.core.model.TrustState
+import id.narutama.devkit.core.security.GitBrowserAuth
+import id.narutama.devkit.core.security.GitDeviceAuthorization
+import id.narutama.devkit.core.security.GitOAuthProvider
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ProjectsScreen(
@@ -74,12 +84,14 @@ fun ProjectsScreen(
     errorBanner: String?,
     cloneInProgress: Boolean,
     cloneError: String?,
+    gitLabCloneSignInPending: Boolean = false,
     telemetry: DeviceTelemetry? = null,
     runtimeMode: RuntimeMode = RuntimeMode.STANDALONE_RND,
     lowResourceMode: Boolean = false,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onCreateTemplate: (displayName: String, packageName: String, template: ProjectTemplate) -> Unit,
     onCloneHttps: (displayName: String, httpsUrl: String, branch: String?, accessToken: String?, shallow: Boolean) -> Unit,
+    gitBrowserAuth: GitBrowserAuth? = null,
     sshPublicKey: String? = null,
     onEnsureSshKey: () -> Unit = {},
     onResetCloneError: () -> Unit,
@@ -118,6 +130,8 @@ fun ProjectsScreen(
         CloneHttpsDialog(
             inProgress = cloneInProgress,
             error = cloneError,
+            gitLabSignInPending = gitLabCloneSignInPending,
+            gitBrowserAuth = gitBrowserAuth,
             sshPublicKey = sshPublicKey,
             onEnsureSshKey = onEnsureSshKey,
             onDismiss = {
@@ -712,6 +726,8 @@ private fun CreateTemplateDialog(
 private fun CloneHttpsDialog(
     inProgress: Boolean,
     error: String?,
+    gitLabSignInPending: Boolean,
+    gitBrowserAuth: GitBrowserAuth?,
     sshPublicKey: String? = null,
     onEnsureSshKey: () -> Unit = {},
     onDismiss: () -> Unit,
@@ -737,6 +753,8 @@ private fun CloneHttpsDialog(
         urlValidation.getOrNull()?.substringAfter("://")?.substringBefore('/')?.lowercase()
     }
     var accessToken by remember(host) { mutableStateOf("") }
+    val oauthProvider = GitOAuthProvider.forHost(host)
+    var signingIn by remember(host, isSshUrl) { mutableStateOf(false) }
     val provider = when (host) {
         "gitlab.com" -> "GitLab"
         "github.com" -> "GitHub"
@@ -758,6 +776,10 @@ private fun CloneHttpsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (gitLabSignInPending) {
+                    Text("Approve access in the GitLab browser tab. Clone will continue when Narutama opens again.")
+                    return@Column
+                }
                 OutlinedTextField(
                     value = repoUrl,
                     onValueChange = { repoUrl = it },
@@ -773,6 +795,42 @@ private fun CloneHttpsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (!isSshUrl && trimmedUrl.startsWith("https://")) {
+                    if (oauthProvider == GitOAuthProvider.GITHUB && gitBrowserAuth != null) {
+                        BrowserSignIn(
+                            provider = oauthProvider,
+                            auth = gitBrowserAuth,
+                            enabled = !inProgress,
+                            signingIn = signingIn,
+                            onSigningInChange = { signingIn = it },
+                            onAuthorized = { accessToken = "" }
+                        )
+                    } else if (oauthProvider == GitOAuthProvider.GITLAB && gitBrowserAuth != null) {
+                        Text(
+                            if (gitBrowserAuth.isConfigured(oauthProvider)) "Clone opens GitLab in your browser if sign-in is needed."
+                            else "GitLab browser sign-in requires an OAuth client ID in this build.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    if (provider != null && loginUrl != null) {
+                        OutlinedButton(onClick = { uriHandler.openUri(loginUrl) }) {
+                            Text("Create $provider PAT")
+                        }
+                    }
+                    OutlinedTextField(
+                        value = accessToken,
+                        onValueChange = { accessToken = it },
+                        label = { Text("Personal Access Token (optional)") },
+                        supportingText = { Text("Saved in Android Keystore for pull and push.") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (error != null) {
+                    Text(error, color = MaterialTheme.colorScheme.error)
+                }
                 OutlinedTextField(
                     value = branch,
                     onValueChange = { branch = it },
@@ -803,23 +861,6 @@ private fun CloneHttpsDialog(
                         label = { Text("Full History") }
                     )
                 }
-                if (!isSshUrl && trimmedUrl.startsWith("https://")) {
-                    OutlinedTextField(
-                        value = accessToken,
-                        onValueChange = { accessToken = it },
-                        label = { Text("${provider ?: "HTTPS"} Personal Access Token (optional)") },
-                        supportingText = { Text("Stored in Keystore for git pull/push via GIT_ASKPASS (never in .git/config).") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (provider != null && loginUrl != null) {
-                        OutlinedButton(onClick = {
-                            uriHandler.openUri(loginUrl)
-                        }) { Text("Create $provider PAT") }
-                    }
-                }
                 if (isSshUrl) {
                     if (sshPublicKey.isNullOrBlank()) {
                         OutlinedButton(onClick = onEnsureSshKey, modifier = Modifier.fillMaxWidth()) {
@@ -838,14 +879,12 @@ private fun CloneHttpsDialog(
                         ) { Text("Copy Ed25519 Public Key") }
                     }
                 }
-                if (error != null) {
-                    Text(error, color = MaterialTheme.colorScheme.error)
-                }
             }
         },
         confirmButton = {
             Button(
-                enabled = urlValidation.isSuccess && branchValidation.isSuccess && !inProgress,
+                enabled = urlValidation.isSuccess && branchValidation.isSuccess &&
+                    !inProgress && !signingIn && !gitLabSignInPending,
                 onClick = {
                     onConfirm(
                         displayName,
@@ -856,11 +895,100 @@ private fun CloneHttpsDialog(
                     )
                 }
             ) {
-                Text(if (inProgress) "Cloning…" else "Clone Read-Only")
+                Text(when {
+                    gitLabSignInPending -> "Waiting for GitLab…"
+                    inProgress -> "Cloning…"
+                    else -> "Clone Read-Only"
+                })
             }
         },
         dismissButton = {
             OutlinedButton(onClick = onDismiss, enabled = !inProgress) { Text("Cancel") }
         }
     )
+}
+
+@Composable
+private fun BrowserSignIn(
+    provider: GitOAuthProvider,
+    auth: GitBrowserAuth,
+    enabled: Boolean,
+    signingIn: Boolean,
+    onSigningInChange: (Boolean) -> Unit,
+    onAuthorized: () -> Unit
+) {
+    if (!auth.isConfigured(provider)) {
+        Text(
+            "${provider.label} browser sign-in requires an OAuth client ID in this build.",
+            style = MaterialTheme.typography.bodySmall
+        )
+        return
+    }
+
+    var connected by remember(provider) { mutableStateOf(false) }
+    var challenge by remember(provider) { mutableStateOf<GitDeviceAuthorization?>(null) }
+    var error by remember(provider) { mutableStateOf<String?>(null) }
+    val uriHandler = LocalUriHandler.current
+    val clipboard = androidx.compose.ui.platform.LocalClipboard.current.nativeClipboard
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(provider) {
+        connected = withContext(Dispatchers.IO) { auth.hasSession(provider) }
+    }
+    LaunchedEffect(provider, signingIn) {
+        if (!signingIn) return@LaunchedEffect
+        challenge = null
+        error = null
+        try {
+            auth.authorizeGitHub { challenge = it }
+            connected = true
+            onAuthorized()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: IllegalStateException) {
+            error = failure.message ?: "${provider.label} sign-in failed."
+        } catch (_: Exception) {
+            error = "Could not save ${provider.label} sign-in. Try again."
+        }
+        challenge = null
+        onSigningInChange(false)
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val device = challenge
+        if (signingIn) {
+            if (device == null) {
+                Text("Requesting a sign-in code…")
+            } else {
+                Text("Enter this code in your browser: ${device.userCode}")
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        runCatching { uriHandler.openUri(device.browserUrl) }
+                            .onFailure { error = "Could not open the browser." }
+                    }) { Text("Open ${provider.label}") }
+                    OutlinedButton(onClick = { clipboard.copyPlainText(device.userCode) }) { Text("Copy code") }
+                }
+            }
+            TextButton(onClick = {
+                challenge = null
+                onSigningInChange(false)
+            }) { Text("Cancel sign-in") }
+        } else {
+            if (connected) Text("Signed in to ${provider.label}")
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(enabled = enabled, onClick = { onSigningInChange(true) }) {
+                    Text(if (connected) "Sign in again" else "Sign in to ${provider.label}")
+                }
+                if (connected) {
+                    TextButton(enabled = enabled, onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { auth.disconnect(provider) }
+                            connected = false
+                        }
+                    }) { Text("Disconnect") }
+                }
+            }
+        }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    }
 }

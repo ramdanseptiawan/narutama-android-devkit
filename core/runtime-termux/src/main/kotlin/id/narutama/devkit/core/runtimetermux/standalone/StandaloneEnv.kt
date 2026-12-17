@@ -41,6 +41,12 @@ data class StandaloneRuntimeConfig(
 internal fun File.canonicalSpaceSafe(): File = runCatching { canonicalFile }.getOrDefault(absoluteFile)
 
 internal object StandaloneUtils {
+    fun gitAuthenticationRequired(stderr: String): Boolean = stderr.lineSequence().any { line ->
+        line.startsWith("fatal: could not read Username for ") ||
+            line.startsWith("fatal: Authentication failed for ") ||
+            line.startsWith("remote: HTTP Basic: Access denied")
+    }
+
     private val JVM_ARGS_TOKEN_REGEX = Regex("""(?:[^\s"']|"[^"]*"|'[^']*')+""")
     private val JAVA_MAJOR_REGEX = Regex("^\"?(\\d+)")
 
@@ -129,10 +135,21 @@ internal object StandaloneUtils {
         }
     }
 
+    private val androidProcessVariables = setOf(
+        "ANDROID_ROOT", "ANDROID_DATA", "ANDROID_ART_ROOT", "ANDROID_I18N_ROOT",
+        "ANDROID_RUNTIME_ROOT", "ANDROID_TZDATA_ROOT", "BOOTCLASSPATH",
+        "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH"
+    )
+
+    fun processBuilder(argv: List<String>, env: Map<String, String>): ProcessBuilder =
+        ProcessBuilder(argv).apply {
+            environment().keys.retainAll(androidProcessVariables)
+            environment().putAll(env)
+        }
+
     fun probeCommand(argv: List<String>, env: Map<String, String>, timeoutSec: Long = 6): Pair<Boolean, String> {
         return runCatching {
-            val pb = ProcessBuilder(argv).redirectErrorStream(true)
-            pb.environment().putAll(env)
+            val pb = processBuilder(argv, env).redirectErrorStream(true)
             val proc = pb.start()
             proc.outputStream.close()
             val outputRef = AtomicReference("")
@@ -159,8 +176,7 @@ internal object StandaloneUtils {
         timeoutSec: Long = 120,
         stdinBytes: ByteArray? = null
     ): Triple<Int, String, String> {
-        val pb = ProcessBuilder(argv).directory(cwd)
-        pb.environment().putAll(env)
+        val pb = processBuilder(argv, env).directory(cwd)
         val proc = pb.start()
         val stdoutRef = AtomicReference("")
         val stderrRef = AtomicReference("")

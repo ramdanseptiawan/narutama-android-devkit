@@ -98,6 +98,8 @@ import id.narutama.devkit.core.model.WirelessAdbSummary
 import id.narutama.devkit.core.model.DeviceTelemetry
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitRemoteBranch
+import id.narutama.devkit.core.model.GitRemoteBranchesInfo
 import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
@@ -195,6 +197,8 @@ fun AdaptiveIdeWorkspaceScreen(
     gitStatus: GitStatus?,
     gitDiff: GitDiff?,
     gitBranches: GitBranchesInfo? = null,
+    gitRemoteBranches: GitRemoteBranchesInfo? = null,
+    gitRemoteBranchesLoading: Boolean = false,
     gitCommits: List<GitCommitSummary> = emptyList(),
     gitCheckpoints: List<GitCheckpoint> = emptyList(),
     gitStashes: List<GitStashEntry> = emptyList(),
@@ -257,6 +261,8 @@ fun AdaptiveIdeWorkspaceScreen(
     onDiscardFileGit: (String) -> Unit = {},
     onCommitGit: (String) -> Unit,
     onCheckoutBranchGit: (String, Boolean) -> Unit = { _, _ -> },
+    onLoadRemoteBranches: () -> Unit = {},
+    onCheckoutRemoteBranch: (GitRemoteBranch) -> Unit = {},
     onPullGit: () -> Unit = {},
     onPushGit: () -> Unit = {},
     onSelectTheme: (DevKitThemeMode) -> Unit = {},
@@ -1149,6 +1155,8 @@ fun AdaptiveIdeWorkspaceScreen(
                             gitStatus = gitStatus,
                             gitDiff = gitDiff,
                             gitBranches = gitBranches,
+                            gitRemoteBranches = gitRemoteBranches,
+                            gitRemoteBranchesLoading = gitRemoteBranchesLoading,
                             gitCommits = gitCommits,
                             gitCheckpoints = gitCheckpoints,
                             gitStashes = gitStashes,
@@ -1167,6 +1175,8 @@ fun AdaptiveIdeWorkspaceScreen(
                             onDiscardFile = onDiscardFileGit,
                             onCommitChanges = onCommitGit,
                             onCheckoutBranch = onCheckoutBranchGit,
+                            onLoadRemoteBranches = onLoadRemoteBranches,
+                            onCheckoutRemoteBranch = onCheckoutRemoteBranch,
                             onPullGit = onPullGit,
                             onPushGit = onPushGit,
                             onOpenFileInEditor = openWorkspaceFile,
@@ -1463,6 +1473,8 @@ fun AdaptiveIdeWorkspaceScreen(
                                 gitStatus = gitStatus,
                                 gitDiff = gitDiff,
                                 gitBranches = gitBranches,
+                                gitRemoteBranches = gitRemoteBranches,
+                                gitRemoteBranchesLoading = gitRemoteBranchesLoading,
                                 gitCommits = gitCommits,
                                 gitCheckpoints = gitCheckpoints,
                                 gitStashes = gitStashes,
@@ -1481,6 +1493,8 @@ fun AdaptiveIdeWorkspaceScreen(
                                 onDiscardFile = onDiscardFileGit,
                                 onCommitChanges = onCommitGit,
                                 onCheckoutBranch = onCheckoutBranchGit,
+                                onLoadRemoteBranches = onLoadRemoteBranches,
+                                onCheckoutRemoteBranch = onCheckoutRemoteBranch,
                                 onPullGit = onPullGit,
                                 onPushGit = onPushGit,
                                 onOpenFileInEditor = { path ->

@@ -63,6 +63,8 @@ import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.model.GitBranchesInfo
+import id.narutama.devkit.core.model.GitRemoteBranch
+import id.narutama.devkit.core.model.GitRemoteBranchesInfo
 import id.narutama.devkit.core.model.GitChangeType
 import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
@@ -71,11 +73,61 @@ import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 
 @Composable
+private fun RemoteBranchesDialog(
+    info: GitRemoteBranchesInfo?,
+    loading: Boolean,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit,
+    onSelect: (GitRemoteBranch) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val branches = remember(info, query) {
+        info?.branches.orEmpty().filter { it.displayName.contains(query.trim(), ignoreCase = true) }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Remote branches") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (info?.branches?.isNotEmpty() == true) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("Search branches") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (loading) Text("Loading remote branches…")
+                LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)) {
+                    items(info?.errors.orEmpty()) { message ->
+                        Text(message, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 4.dp))
+                    }
+                    if (!loading && branches.isEmpty() && info?.errors.isNullOrEmpty()) {
+                        item { Text(if (query.isBlank()) "No remote branches found." else "No matching branches.") }
+                    }
+                    items(branches, key = { it.remote to it.name }) { branch ->
+                        DropdownMenuItem(
+                            text = { Text(branch.displayName) },
+                            onClick = { onSelect(branch) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+        dismissButton = { TextButton(onClick = onRefresh, enabled = !loading) { Text("Refresh") } }
+    )
+}
+
+@Composable
 fun GitChangesPanel(
     gitStatus: GitStatus?,
     gitDiff: GitDiff?,
     modifier: Modifier = Modifier,
     gitBranches: GitBranchesInfo? = null,
+    gitRemoteBranches: GitRemoteBranchesInfo? = null,
+    gitRemoteBranchesLoading: Boolean = false,
     gitCommits: List<GitCommitSummary> = emptyList(),
     gitCheckpoints: List<GitCheckpoint> = emptyList(),
     gitStashes: List<GitStashEntry> = emptyList(),
@@ -86,6 +138,8 @@ fun GitChangesPanel(
     onDiscardFile: (String) -> Unit = {},
     onCommitChanges: (String) -> Unit,
     onCheckoutBranch: (branch: String, create: Boolean) -> Unit = { _, _ -> },
+    onLoadRemoteBranches: () -> Unit = {},
+    onCheckoutRemoteBranch: (GitRemoteBranch) -> Unit = {},
     onPullGit: () -> Unit = {},
     onPushGit: () -> Unit = {},
     onCreateCheckpoint: () -> Unit = {},
@@ -103,6 +157,7 @@ fun GitChangesPanel(
     var reviewCommit by remember(gitStatus?.projectId) { mutableStateOf(false) }
     var showHistory by remember(gitStatus?.projectId) { mutableStateOf(false) }
     var branchMenuOpen by remember { mutableStateOf(false) }
+    var showRemoteBranches by remember(gitStatus?.projectId) { mutableStateOf(false) }
     var showCreateBranchDialog by remember { mutableStateOf(false) }
     var newBranchName by remember { mutableStateOf("") }
     var discardTarget by remember { mutableStateOf<String?>(null) }
@@ -147,6 +202,19 @@ fun GitChangesPanel(
             },
             dismissButton = {
                 TextButton(onClick = { discardTarget = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showRemoteBranches) {
+        RemoteBranchesDialog(
+            info = gitRemoteBranches,
+            loading = gitRemoteBranchesLoading,
+            onRefresh = onLoadRemoteBranches,
+            onDismiss = { showRemoteBranches = false },
+            onSelect = { branch ->
+                showRemoteBranches = false
+                onCheckoutRemoteBranch(branch)
             }
         )
     }
@@ -220,6 +288,19 @@ fun GitChangesPanel(
                             }
                         }
                         DropdownMenu(expanded = branchMenuOpen, onDismissRequest = { branchMenuOpen = false }) {
+                            if (gitBranches?.hasRemotes == true) {
+                                DropdownMenuItem(
+                                    text = { Text("Remote branches…") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        branchMenuOpen = false
+                                        showRemoteBranches = true
+                                        onLoadRemoteBranches()
+                                    }
+                                )
+                            }
                             gitBranches?.branches.orEmpty().forEach { br ->
                                 DropdownMenuItem(
                                     text = { Text(if (br == gitBranches?.current) "● $br" else br) },

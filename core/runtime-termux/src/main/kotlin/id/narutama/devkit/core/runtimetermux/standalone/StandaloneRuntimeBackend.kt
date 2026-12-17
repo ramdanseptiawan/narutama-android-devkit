@@ -3,6 +3,7 @@ package id.narutama.devkit.core.runtimetermux.standalone
 import android.os.Build
 import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.common.SafePathValidator
+import id.narutama.devkit.core.common.SecretRedactor
 import id.narutama.devkit.core.database.NarutamaDatabase
 import id.narutama.devkit.core.model.AgentAdapterInfo
 import id.narutama.devkit.core.model.AgentId
@@ -23,6 +24,8 @@ import id.narutama.devkit.core.model.GitCheckpoint
 import id.narutama.devkit.core.model.GitCommitSummary
 import id.narutama.devkit.core.model.GitDiff
 import id.narutama.devkit.core.model.GitDiffHunk
+import id.narutama.devkit.core.model.GitRemoteBranch
+import id.narutama.devkit.core.model.GitRemoteBranchesInfo
 import id.narutama.devkit.core.model.GitFileChange
 import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
@@ -47,10 +50,13 @@ import id.narutama.devkit.core.model.TrustState
 import id.narutama.devkit.core.runtimeapi.PairingEnrollment
 import id.narutama.devkit.core.runtimeapi.RuntimeBackend
 import id.narutama.devkit.core.runtimeapi.TerminalConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -80,24 +86,33 @@ class StandaloneRuntimeBackend(
     @Volatile
     private var runtimeConfig: StandaloneRuntimeConfig? = null
 
-    private val persistenceScope = CoroutineScope(SupervisorJob() + ioDispatcher)
+    private val buildWrites = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+
+    init {
+        CoroutineScope(SupervisorJob() + ioDispatcher).launch {
+            for (write in buildWrites) runCatching { write() }
+        }
+    }
     private val projects = ConcurrentHashMap<String, Project>()
     private val ptySessions = ConcurrentHashMap<String, PtySessionHost>()
     private val openAiSessions = ConcurrentHashMap<String, OpenAiTerminalSession>()
     private val sessionMeta = ConcurrentHashMap<String, TerminalSession>()
     private val buildEngine = StandaloneBuildEngine(
         configProvider = { requireConfig() },
-        onJobUpdated = { job -> persistenceScope.launch { runCatching { database.upsertBuildJob(job) } } },
-        onArtifactCollected = { artifact -> persistenceScope.launch { runCatching { database.upsertArtifact(artifact) } } }
+        onJobUpdated = { job -> buildWrites.trySend { database.upsertBuildJob(job) } },
+        onArtifactCollected = { artifact -> buildWrites.trySend { database.upsertArtifact(artifact) } }
     )
 
     private val embeddedProfileId = "agp90-api36-arm64"
     private val maxEditorBytes = 2 * 1024 * 1024L
 
     fun initialize(config: StandaloneRuntimeConfig) {
+        if (runtimeConfig == null) {
+            config.stateDir.listFiles { _, name -> name.startsWith("narutama-ks-") && name.endsWith(".jks") }
+                .orEmpty().forEach { if (it.isFile) it.delete() }
+        }
         runtimeConfig = config
         config.projectsDir.mkdirs()
-        config.stateDir.mkdirs()
         config.gradleHomeDir.mkdirs()
         config.localMavenCacheDir.mkdirs()
         loadProjects(config)
@@ -486,7 +501,7 @@ class StandaloneRuntimeBackend(
         val pid = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val root = File(cfg.projectsDir, pid)
-        val argv = mutableListOf(cfg.gitBinary.path, "clone")
+        val argv = mutableListOf(cfg.gitBinary.path, "clone", "--quiet")
         if (shallow) argv += listOf("--depth", "1")
         if (validatedBranch != null) argv += listOf("--branch", validatedBranch)
         argv += listOf("--", validatedUrl, root.absolutePath)
@@ -495,17 +510,28 @@ class StandaloneRuntimeBackend(
         val authEnv = gitCredentialVault?.buildGitAuthEnv(
             remoteUrl = validatedUrl,
             explicitToken = accessToken,
-            stateDir = cfg.stateDir,
-            bashPath = cfg.bashBinary.absolutePath,
             sshBinaryPath = sshBin
         ).orEmpty()
-        val cloneEnv = cfg.env + authEnv
+        val cloneEnv = cfg.env + authEnv + ("LC_ALL" to "C")
 
         val (rc, _, stderr) = StandaloneUtils.runCommand(argv, cfg.projectsDir, cloneEnv, 120)
         if (rc != 0) {
             root.deleteRecursively()
-            val cleanErr = if (!accessToken.isNullOrBlank()) stderr.replace(accessToken, "[redacted]") else stderr
-            error("Git clone failed: ${cleanErr.lines().firstOrNull { it.isNotBlank() } ?: "exit $rc"}")
+            val token = accessToken?.trim()
+            val cleanErr = SecretRedactor.redact(
+                if (token.isNullOrEmpty()) stderr else stderr.replace(token, "[redacted]")
+            )
+            val details = cleanErr.lineSequence()
+                .map(String::trim)
+                .filter { it.isNotEmpty() && !it.startsWith("Cloning into ") }
+                .toList()
+                .takeLast(4)
+                .joinToString("\n")
+            val message = "Git clone failed: ${details.ifEmpty { "exit $rc" }}"
+            if (isHttps && StandaloneUtils.gitAuthenticationRequired(cleanErr)) {
+                throw DevKitException.GitAuthenticationRequiredException(message)
+            }
+            error(message)
         }
         val (_, branchOut, _) = StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, "rev-parse", "--abbrev-ref", "HEAD"), root, cfg.env, 15)
         val (detectedName, detectedPackage) = StandaloneUtils.detectWorkspaceIdentity(root)
@@ -760,21 +786,27 @@ class StandaloneRuntimeBackend(
 
     // ── Git Operations ──
 
-    private fun runGit(projectId: String, vararg args: String, timeoutSec: Long = 60, withAuth: Boolean = false): Triple<Int, String, String> {
+    private fun runGit(
+        projectId: String,
+        vararg args: String,
+        timeoutSec: Long = 60,
+        withAuth: Boolean = false,
+        authRemoteUrl: String? = null
+    ): Triple<Int, String, String> {
         val cfg = requireConfig()
         val root = resolveSafePath(projectId, "")
         val env = if (withAuth && gitCredentialVault != null) {
-            val remote = projects[projectId]?.remoteUrl
+            val remote = authRemoteUrl ?: projects[projectId]?.remoteUrl
             val sshBin = File(cfg.toolchainRoot, "bin/ssh").takeIf { it.isFile }?.absolutePath
             cfg.env + gitCredentialVault.buildGitAuthEnv(
                 remoteUrl = remote,
                 explicitToken = null,
-                stateDir = cfg.stateDir,
-                bashPath = cfg.bashBinary.absolutePath,
-                sshBinaryPath = sshBin
+                sshBinaryPath = sshBin,
+                forPush = args.firstOrNull() == "push"
             )
         } else cfg.env
-        return StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, *args), root, env, timeoutSec)
+        val result = StandaloneUtils.runCommand(listOf(cfg.gitBinary.path, *args), root, env, timeoutSec)
+        return if (withAuth) result.copy(third = SecretRedactor.redact(result.third)) else result
     }
 
     override suspend fun gitStatus(projectId: String): GitStatus = withContext(ioDispatcher) {
@@ -867,7 +899,82 @@ class StandaloneRuntimeBackend(
     override suspend fun gitBranches(projectId: String): GitBranchesInfo = withContext(ioDispatcher) {
         val (_, out, _) = runGit(projectId, "branch", "--format=%(refname:short)")
         val (_, cur, _) = runGit(projectId, "rev-parse", "--abbrev-ref", "HEAD")
-        GitBranchesInfo(cur.trim().ifBlank { "main" }, out.lines().map { it.trim() }.filter { it.isNotBlank() })
+        val (_, remotes, _) = runGit(projectId, "remote")
+        GitBranchesInfo(cur.trim().ifBlank { "main" }, out.lineSequence().filter(String::isNotBlank).toList(), remotes.isNotBlank())
+    }
+
+    override suspend fun gitRemoteBranches(projectId: String): GitRemoteBranchesInfo = withContext(ioDispatcher) {
+        val (remoteRc, remoteNames, remoteError) = runGit(projectId, "remote")
+        if (remoteRc != 0) error(remoteError.trim().ifBlank { "Could not list Git remotes." })
+        val branches = mutableListOf<GitRemoteBranch>()
+        val errors = mutableListOf<String>()
+        for (remote in remoteNames.lineSequence().filter(String::isNotBlank)) {
+            ensureActive()
+            try {
+                val url = gitRemoteUrl(projectId, remote)
+                val (rc, out, stderr) = runGit(
+                    projectId, "ls-remote", "--heads", "--", remote, timeoutSec = 30,
+                    withAuth = true, authRemoteUrl = url
+                )
+                if (rc != 0) error(stderr.trim().ifBlank { "Could not list branches." })
+                branches += out.lineSequence().mapNotNull { line ->
+                    val ref = line.substringAfter('\t', "")
+                    ref.takeIf { it.startsWith("refs/heads/") }
+                        ?.removePrefix("refs/heads/")?.takeIf(String::isNotBlank)
+                        ?.let { GitRemoteBranch(remote, it) }
+                }
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                errors += "$remote · ${SecretRedactor.redact(failure.message.orEmpty()).take(400)}"
+            }
+        }
+        GitRemoteBranchesInfo(branches, errors)
+    }
+
+    override suspend fun gitCheckoutRemoteBranch(projectId: String, branch: GitRemoteBranch): GitStatus = withContext(ioDispatcher) {
+        val name = SafePathValidator.validateGitBranchName(branch.name).getOrThrow()
+        val remote = SafePathValidator.validateGitBranchName(branch.remote).getOrThrow()
+        require(name != "HEAD") { "HEAD cannot be used as a local branch name." }
+        val url = gitRemoteUrl(projectId, remote)
+        val remoteRef = "refs/heads/$name"
+        val trackingRef = "refs/remotes/$remote/$name"
+        val (localExists, _, _) = runGit(projectId, "show-ref", "--verify", "--quiet", "refs/heads/$name")
+        val switchArgs = if (localExists == 0) {
+            val (_, upstream, _) = runGit(
+                projectId, "for-each-ref", "--format=%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads/$name"
+            )
+            require(upstream.trim() == "$remote\t$remoteRef") {
+                "Local branch '$name' already exists and does not track '${branch.displayName}'."
+            }
+            listOf("switch", "--no-recurse-submodules", "--", name)
+        } else {
+            val (symbolic, _, _) = runGit(projectId, "symbolic-ref", "--quiet", trackingRef)
+            require(symbolic != 0) { "Cannot replace a symbolic remote ref." }
+            val (fetched, _, fetchError) = runGit(
+                projectId, "fetch", "--no-tags", "--no-recurse-submodules", "--", remote, "+$remoteRef:$trackingRef",
+                timeoutSec = 120, withAuth = true, authRemoteUrl = url
+            )
+            if (fetched != 0) error(fetchError.trim().ifBlank { "Could not fetch '${branch.displayName}'." })
+            val (_, refspecs, _) = runGit(projectId, "config", "--get-all", "remote.$remote.fetch")
+            val configured = refspecs.lineSequence().map { it.removePrefix("+") }.any {
+                it == "$remoteRef:$trackingRef" || it == "refs/heads/*:refs/remotes/$remote/*"
+            }
+            if (!configured) {
+                val (mapped, _, mapError) = runGit(projectId, "remote", "set-branches", "--add", "--", remote, name)
+                if (mapped != 0) error(mapError.trim().ifBlank { "Could not track '${branch.displayName}'." })
+            }
+            listOf("switch", "--no-recurse-submodules", "--track", "-c", name, trackingRef)
+        }
+        val (rc, _, stderr) = runGit(projectId, *switchArgs.toTypedArray())
+        if (rc != 0) error(stderr.trim().ifBlank { "Remote branch checkout failed." })
+        gitStatus(projectId)
+    }
+
+    private fun gitRemoteUrl(projectId: String, remote: String): String {
+        val (rc, out, stderr) = runGit(projectId, "remote", "get-url", "--", remote)
+        if (rc != 0) error(SecretRedactor.redact(stderr.trim()).ifBlank { "Could not read remote '$remote'." })
+        return SafePathValidator.validateGitCloneUrl(out.trim()).getOrThrow()
     }
 
     override suspend fun gitCheckoutBranch(projectId: String, branch: String, create: Boolean): GitStatus = withContext(ioDispatcher) {
@@ -887,15 +994,36 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitPull(projectId: String): GitStatus = withContext(ioDispatcher) {
-        val (rc, _, stderr) = runGit(projectId, "pull", "--ff-only", timeoutSec = 90, withAuth = true)
+        val (rc, _, stderr) = runGit(
+            projectId, "pull", "--ff-only", timeoutSec = 90, withAuth = true, authRemoteUrl = currentBranchRemoteUrl(projectId)
+        )
         if (rc != 0) error(stderr.trim().ifBlank { "Git pull failed." })
         gitStatus(projectId)
     }
 
     override suspend fun gitPush(projectId: String): GitStatus = withContext(ioDispatcher) {
-        val (rc, _, stderr) = runGit(projectId, "push", timeoutSec = 90, withAuth = true)
+        val (rc, _, stderr) = runGit(
+            projectId, "push", timeoutSec = 90, withAuth = true, authRemoteUrl = currentBranchRemoteUrl(projectId, forPush = true)
+        )
         if (rc != 0) error(stderr.trim().ifBlank { "Git push failed." })
         gitStatus(projectId)
+    }
+
+    private fun currentBranchRemoteUrl(projectId: String, forPush: Boolean = false): String? {
+        val (headRc, head, _) = runGit(projectId, "symbolic-ref", "--quiet", "--short", "HEAD")
+        val branch = head.trim()
+        if (headRc != 0 || branch.isEmpty()) return null
+        val keys = if (forPush) {
+            listOf("branch.$branch.pushRemote", "remote.pushDefault", "branch.$branch.remote")
+        } else listOf("branch.$branch.remote")
+        val remote = keys.firstNotNullOfOrNull { key ->
+            val (rc, value, _) = runGit(projectId, "config", "--get", key)
+            value.trim().takeIf { rc == 0 && it.isNotEmpty() }
+        } ?: return null
+        val args = if (forPush) listOf("remote", "get-url", "--push", "--", remote)
+        else listOf("remote", "get-url", "--", remote)
+        val (rc, url, _) = runGit(projectId, *args.toTypedArray())
+        return url.trim().takeIf { rc == 0 && it.isNotEmpty() }
     }
 
     override suspend fun gitCreateCheckpoint(projectId: String, label: String): GitCheckpoint? = withContext(ioDispatcher) {
@@ -1040,11 +1168,15 @@ class StandaloneRuntimeBackend(
         buildEngine.projectBuildModel(projectId, resolveSafePath(projectId, ""))
     }
 
-    override suspend fun startBuild(request: BuildRequest): JobId = withContext(ioDispatcher) {
-        val proj = projects[request.projectId] ?: error("Project ${request.projectId} not found.")
-        if (proj.trustState != TrustState.TRUSTED_EXECUTION) {
-            throw DevKitException.UntrustedProjectException(request.projectId)
+    private fun requireExecutionTrust(projectId: String) {
+        val project = projects[projectId] ?: error("Project $projectId not found.")
+        if (project.trustState != TrustState.TRUSTED_EXECUTION) {
+            throw DevKitException.UntrustedProjectException(projectId)
         }
+    }
+
+    override suspend fun startBuild(request: BuildRequest): JobId = withContext(ioDispatcher) {
+        requireExecutionTrust(request.projectId)
         buildEngine.startBuild(request, resolveSafePath(request.projectId, ""))
     }
 
@@ -1115,6 +1247,7 @@ class StandaloneRuntimeBackend(
             .sortedBy { it.createdAtEpochMs }
 
     override suspend fun startTerminal(request: TerminalRequest): TerminalId = withContext(ioDispatcher) {
+        requireExecutionTrust(request.projectId)
         val cfg = requireConfig()
         val root = resolveSafePath(request.projectId, "")
         val tid = TerminalId("pty-${UUID.randomUUID().toString().replace("-", "").take(8)}")

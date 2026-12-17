@@ -26,14 +26,13 @@ import id.narutama.devkit.core.model.RuntimeMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -43,25 +42,28 @@ import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.io.InputStream
 import java.net.URI
+import java.nio.file.Files
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 internal class StandaloneBuildEngine(
     private val configProvider: () -> StandaloneRuntimeConfig,
     private val onJobUpdated: (JobSnapshot) -> Unit = {},
-    private val onArtifactCollected: (Artifact) -> Unit = {}
+    private val onArtifactCollected: (Artifact) -> Unit = {},
+    private val gradleTimeoutMillis: Long = TimeUnit.MINUTES.toMillis(30)
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     private val jobs = ConcurrentHashMap<String, JobSnapshot>()
     private val jobEvents = ConcurrentHashMap<String, ArrayDeque<JobEvent>>()
-    private val jobStreams = ConcurrentHashMap<String, MutableSharedFlow<JobEvent>>()
+    private val jobUpdates = ConcurrentHashMap<String, MutableStateFlow<Long>>()
+    private val jobLock = Any()
     private val activeJobId = AtomicReference<String?>(null)
-    private val activeProcess = AtomicReference<Process?>(null)
     private val artifacts = ConcurrentHashMap<String, Artifact>()
     private val artifactFiles = ConcurrentHashMap<String, File>()
 
@@ -85,8 +87,9 @@ internal class StandaloneBuildEngine(
 
     fun isBuildActive(): Boolean = activeJobId.get() != null
 
-    fun getJob(id: JobId): JobSnapshot =
+    fun getJob(id: JobId): JobSnapshot = synchronized(jobLock) {
         jobs[id.value] ?: error("Job ${id.value} not found.")
+    }
 
     fun listArtifacts(projectId: String?): List<Artifact> =
         artifacts.values
@@ -100,43 +103,32 @@ internal class StandaloneBuildEngine(
         return destinationFile
     }
 
-    fun observeJob(id: JobId, afterSequence: Long): Flow<JobEvent> = flow {
-        val history = jobEvents[id.value]?.let { dq -> synchronized(dq) { dq.filter { it.seq > afterSequence } } }.orEmpty()
-        var lastSeq = afterSequence
-        for (ev in history) {
-            emit(ev)
-            lastSeq = maxOf(lastSeq, ev.seq)
-        }
-        val stream = jobStreams[id.value] ?: return@flow
-        if (jobs[id.value]?.status?.isTerminal == true) return@flow
-        stream.collect { ev ->
-            if (ev.seq > lastSeq) {
-                emit(ev)
-                lastSeq = ev.seq
-            }
-            if (ev.type == JobEventType.STATE && ev.status?.isTerminal == true) {
-                throw kotlinx.coroutines.CancellationException("Job finished")
-            }
+    fun observeJob(id: JobId, afterSequence: Long): Flow<JobEvent> {
+        val updates = jobUpdates[id.value] ?: return emptyFlow()
+        return flow {
+            var lastSeq = afterSequence
+            emitAll(updates.transformWhile<Long, JobEvent> {
+                val (events, finished) = synchronized(jobLock) {
+                    jobEvents[id.value].orEmpty().filter { it.seq > lastSeq } to
+                        (jobs[id.value]?.status?.isTerminal != false)
+                }
+                for (event in events) {
+                    emit(event)
+                    lastSeq = event.seq
+                }
+                !finished
+            })
         }
     }
 
-    fun cancelJob(id: JobId): JobSnapshot {
-        val current = jobs[id.value] ?: error("Job ${id.value} not found.")
-        if (!current.status.isTerminal && current.status != JobStatus.CANCELLING) {
-            val updated = current.copy(status = JobStatus.CANCELLING)
-            jobs[id.value] = updated
-            onJobUpdated(updated)
-            emitEvent(id.value, JobEventType.STATE, "system", "Stopping Gradle", status = JobStatus.CANCELLING)
-            activeProcess.get()?.let { proc ->
-                runCatching { proc.destroy() }
-                scope.launch {
-                    kotlinx.coroutines.delay(500)
-                    if (proc.isAlive) runCatching { proc.destroyForcibly() }
-                }
-            }
-            return updated
-        }
-        return current
+    fun cancelJob(id: JobId): JobSnapshot = synchronized(jobLock) {
+        val current = getJob(id)
+        if (current.status.isTerminal || current.status == JobStatus.CANCELLING) return current
+        val updated = current.copy(status = JobStatus.CANCELLING)
+        jobs[id.value] = updated
+        onJobUpdated(updated)
+        emitEvent(id.value, JobEventType.STATE, "system", "Stopping build", status = JobStatus.CANCELLING)
+        getJob(id)
     }
 
     fun clearCaches(): Long {
@@ -362,8 +354,14 @@ internal class StandaloneBuildEngine(
                     add("--init-script")
                     add(sqliteInit.canonicalSpaceSafe().path)
                 }
-                val offlineMavenInit = File(supportDir, "offline-maven.gradle")
-                if (offlineMavenInit.isFile) {
+                if (cfg.bundledMavenDir.isDirectory || cfg.localMavenCacheDir.isDirectory) {
+                    val mavenInit = StandaloneBuildEngine::class.java.getResourceAsStream("/narutama/offline-maven.gradle")
+                        ?.bufferedReader()?.use { it.readText() }
+                        ?: error("Narutama Maven initialization script is missing.")
+                    val offlineMavenInit = cfg.stateDir.resolve("narutama-offline-maven.gradle")
+                    if (!offlineMavenInit.isFile || offlineMavenInit.readText() != mavenInit) {
+                        offlineMavenInit.writeText(mavenInit)
+                    }
                     add("--init-script")
                     add(offlineMavenInit.canonicalSpaceSafe().path)
                 }
@@ -386,8 +384,6 @@ internal class StandaloneBuildEngine(
                 if (gradleTask == "assembleRelease") add("-Pandroid.enableResourceOptimizations=false")
             }
 
-            pruneFinishedJobs()
-
             val snap = JobSnapshot(
                 id = JobId(jobIdStr),
                 projectId = request.projectId,
@@ -398,10 +394,13 @@ internal class StandaloneBuildEngine(
                 startedAtEpochMs = System.currentTimeMillis(),
                 variant = request.variant
             )
-            jobs[jobIdStr] = snap
-            onJobUpdated(snap)
-            jobEvents[jobIdStr] = ArrayDeque()
-            jobStreams[jobIdStr] = MutableSharedFlow(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+            synchronized(jobLock) {
+                pruneFinishedJobs()
+                jobEvents[jobIdStr] = ArrayDeque()
+                jobUpdates[jobIdStr] = MutableStateFlow(0L)
+                jobs[jobIdStr] = snap
+                onJobUpdated(snap)
+            }
 
             scope.launch {
                 executeBuildJob(jobIdStr, request, projectRoot, argv, env, gradleTask, autoWarmOnCacheMiss, notices, cfg.copy(env = env))
@@ -413,7 +412,7 @@ internal class StandaloneBuildEngine(
         }
     }
 
-    private suspend fun executeBuildJob(
+    private fun executeBuildJob(
         jobId: String,
         request: BuildRequest,
         projectRoot: File,
@@ -427,20 +426,21 @@ internal class StandaloneBuildEngine(
         val tempFiles = mutableListOf<File>()
         var modelOutput: File? = null
         val allLogLines = mutableListOf<String>()
+        var collected = emptyList<Pair<Artifact, File>>()
+        var exitCode = 1
+        var diagnostics = emptyList<BuildDiagnostic>()
+        var outcome = "Build failed."
         try {
-            if (jobs[jobId]?.status == JobStatus.CANCELLING) return
-            val runningSnap = jobs[jobId]!!.copy(status = JobStatus.RUNNING)
-            jobs[jobId] = runningSnap
-            onJobUpdated(runningSnap)
-            emitEvent(jobId, JobEventType.STATE, "system", "Executing: ${initialArgv.joinToString(" ")}", status = JobStatus.RUNNING)
+            synchronized(jobLock) {
+                val current = jobs.getValue(jobId)
+                if (current.status == JobStatus.CANCELLING) return
+                val running = current.copy(status = JobStatus.RUNNING)
+                jobs[jobId] = running
+                onJobUpdated(running)
+                emitEvent(jobId, JobEventType.STATE, "system", "Executing: ${initialArgv.joinToString(" ")}", status = JobStatus.RUNNING)
+            }
             notices.forEach { emitEvent(jobId, JobEventType.LOG, "system", it) }
 
-            val hasOfflineMaven = initialArgv.any { it.contains("offline-maven.gradle") }
-            if (!hasOfflineMaven && (cfg.bundledMavenDir.isDirectory || cfg.localMavenCacheDir.isDirectory)) {
-                val initFile = File(cfg.stateDir, "$jobId-offline-maven.gradle").apply { writeText(OFFLINE_MAVEN_INIT_SCRIPT) }
-                tempFiles += initFile
-                initialArgv += listOf("--init-script", initFile.absolutePath)
-            }
             if (request.task == BuildTask.SYNC_PROJECT) {
                 modelOutput = File(cfg.stateDir, "$jobId-model.json")
                 val modelInit = File(cfg.stateDir, "$jobId-model.gradle").apply { writeText(BUILD_MODEL_SCRIPT) }
@@ -467,26 +467,56 @@ internal class StandaloneBuildEngine(
                 initialArgv += listOf("--init-script", unsignedInit.absolutePath)
             }
 
-            suspend fun runOnce(runArgv: List<String>): GradleAttempt = withContext(Dispatchers.IO) {
-                val pb = ProcessBuilder(runArgv).directory(projectRoot)
-                pb.environment().putAll(env)
-                val proc = pb.start()
-                activeProcess.set(proc)
+            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(gradleTimeoutMillis)
+            fun runOnce(runArgv: List<String>): GradleAttempt {
+                if (jobs[jobId]?.status == JobStatus.CANCELLING) return GradleAttempt(1, false, false)
+                val proc = StandaloneUtils.processBuilder(runArgv, env).directory(projectRoot).start()
                 val isOfflineRun = "--offline" in runArgv
-                val missingDependency = AtomicBoolean(false)
-                val missingSdk = AtomicBoolean(false)
-                fun readLogs(input: InputStream, stream: String) {
-                    input.bufferedReader().forEachLine { line ->
-                        if (isOfflineRun && StandaloneUtils.isOfflineCacheMissLine(line)) missingDependency.set(true)
-                        if (isOfflineRun && BuildDiagnosticClassifier.isMissingSdkPackage(line)) missingSdk.set(true)
-                        synchronized(allLogLines) { if (allLogLines.size < 2000) allLogLines += line }
-                        emitEvent(jobId, JobEventType.LOG, stream, line)
+                var missingDependency = false
+                var missingSdk = false
+                var acceptingLogs = true
+                fun readLogs(input: InputStream, stream: String): Thread =
+                    thread(isDaemon = true, name = "narutama-gradle-$stream") {
+                        runCatching {
+                            input.bufferedReader().forEachLine { line ->
+                                synchronized(allLogLines) {
+                                    if (!acceptingLogs) return@forEachLine
+                                    if (isOfflineRun && StandaloneUtils.isOfflineCacheMissLine(line)) missingDependency = true
+                                    if (isOfflineRun && BuildDiagnosticClassifier.isMissingSdkPackage(line)) missingSdk = true
+                                    if (allLogLines.size < 2000) allLogLines += line
+                                    emitEvent(jobId, JobEventType.LOG, stream, line)
+                                }
+                            }
+                        }
                     }
+
+                val stdout = readLogs(proc.inputStream, "stdout")
+                val stderr = readLogs(proc.errorStream, "stderr")
+                var finished = false
+                try {
+                    proc.outputStream.close()
+                    while (jobs[jobId]?.status != JobStatus.CANCELLING && System.nanoTime() < deadline) {
+                        finished = proc.waitFor(100, TimeUnit.MILLISECONDS)
+                        if (finished) break
+                    }
+                } finally {
+                    if (proc.isAlive) {
+                        proc.destroy()
+                        if (!proc.waitFor(500, TimeUnit.MILLISECONDS)) {
+                            proc.destroyForcibly()
+                            proc.waitFor(500, TimeUnit.MILLISECONDS)
+                        }
+                    }
+                    stdout.join(1_000)
+                    stderr.join(1_000)
                 }
-                awaitAll(async { readLogs(proc.inputStream, "stdout") }, async { readLogs(proc.errorStream, "stderr") })
-                val rc = proc.waitFor()
-                activeProcess.compareAndSet(proc, null)
-                GradleAttempt(rc, missingDependency.get(), missingSdk.get())
+                synchronized(allLogLines) {
+                    acceptingLogs = false
+                    if (!finished && jobs[jobId]?.status != JobStatus.CANCELLING) {
+                        return GradleAttempt(124, false, false)
+                    }
+                    return GradleAttempt(if (proc.isAlive) 1 else proc.exitValue(), missingDependency, missingSdk)
+                }
             }
 
             var attempt = runOnce(initialArgv)
@@ -499,7 +529,7 @@ internal class StandaloneBuildEngine(
                 )
                 val onlineArgv = initialArgv.filterNot { it == "--offline" || it == "-Pandroid.builder.sdkDownload=false" } +
                     "-Pandroid.builder.sdkDownload=true"
-                jobs[jobId] = jobs[jobId]!!.copy(commandArgv = onlineArgv)
+                synchronized(jobLock) { jobs[jobId] = jobs.getValue(jobId).copy(commandArgv = onlineArgv) }
                 allLogLines.clear()
                 attempt = runOnce(onlineArgv)
                 if (attempt.exitCode == 0) {
@@ -510,73 +540,67 @@ internal class StandaloneBuildEngine(
                 }
             }
 
-            if (jobs[jobId]?.status == JobStatus.CANCELLING) {
-                val cancelledSnap = jobs[jobId]!!.copy(status = JobStatus.CANCELLED, finishedAtEpochMs = System.currentTimeMillis())
-                jobs[jobId] = cancelledSnap
-                onJobUpdated(cancelledSnap)
-                emitEvent(jobId, JobEventType.STATE, "system", "Gradle stopped", status = JobStatus.CANCELLED)
-                return
-            }
+            if (jobs[jobId]?.status == JobStatus.CANCELLING) return
 
-            val rc = attempt.exitCode
-            if (rc == 0) {
+            if (attempt.exitCode == 0) {
                 if (modelOutput != null && modelOutput.isFile) {
                     val parsed = json.decodeFromString<CachedBuildModel>(modelOutput.readText())
                     val withFp = parsed.copy(fingerprint = modelFingerprint(projectRoot, parsed.inputs))
                     File(cfg.buildModelsDir, "${request.projectId}.json").writeText(json.encodeToString(withFp))
                 }
-                val collected = collectArtifacts(jobId, request, projectRoot, gradleTask, cfg)
-                val ids = collected.map { it.id }
-                val succeededSnap = jobs[jobId]!!.copy(
-                    status = JobStatus.SUCCEEDED,
-                    exitCode = 0,
-                    artifactIds = ids,
-                    finishedAtEpochMs = System.currentTimeMillis()
-                )
-                jobs[jobId] = succeededSnap
-                onJobUpdated(succeededSnap)
-                collected.forEach(onArtifactCollected)
-                emitEvent(
-                    jobId, JobEventType.STATE, "system",
-                    if (modelOutput != null) "Gradle Sync completed" else "Job completed (exit 0)",
-                    status = JobStatus.SUCCEEDED
-                )
+                collected = collectArtifacts(jobId, request, projectRoot, gradleTask, cfg)
+                exitCode = 0
+                outcome = if (modelOutput != null) "Gradle Sync completed" else "Job completed (exit 0)"
             } else {
-                val diags = mutableListOf<BuildDiagnostic>()
-                if (attempt.missingDependency && !attempt.missingSdk) {
-                    diags += BuildDiagnostic(
+                exitCode = attempt.exitCode
+                outcome = if (exitCode == 124) "Gradle exceeded the build timeout." else "Job failed (exit $exitCode)"
+                diagnostics = if (attempt.missingDependency && !attempt.missingSdk) {
+                    listOf(BuildDiagnostic(
                         category = BuildErrorCategory.DEPENDENCY_NETWORK,
                         summary = "A required Gradle dependency is not cached.",
                         lineReference = null,
                         matchedExcerpt = "No cached dependency available for offline mode.",
                         confidence = 1.0f,
                         actionableGuidance = "Disable Strict Offline mode or run one online build to warm the local cache."
-                    )
+                    ))
                 } else {
-                    diags += BuildDiagnosticClassifier.classify(allLogLines)
+                    BuildDiagnosticClassifier.classify(allLogLines)
                 }
-                diags.forEach { d -> emitEvent(jobId, JobEventType.DIAGNOSTIC, "system", d.summary, diagnostic = d) }
-                val failedSnap = jobs[jobId]!!.copy(
-                    status = JobStatus.FAILED,
-                    exitCode = rc,
-                    diagnostics = diags,
-                    finishedAtEpochMs = System.currentTimeMillis()
-                )
-                jobs[jobId] = failedSnap
-                onJobUpdated(failedSnap)
-                emitEvent(jobId, JobEventType.STATE, "system", "Job failed (exit $rc)", status = JobStatus.FAILED)
             }
         } catch (e: Exception) {
-            if (jobs[jobId]?.status != JobStatus.CANCELLING) {
-                val errSnap = jobs[jobId]!!.copy(status = JobStatus.FAILED, exitCode = 1, finishedAtEpochMs = System.currentTimeMillis())
-                jobs[jobId] = errSnap
-                onJobUpdated(errSnap)
-                emitEvent(jobId, JobEventType.STATE, "stderr", e.message ?: "Build failed.", status = JobStatus.FAILED)
-            }
+            outcome = e.message ?: "Build failed."
         } finally {
-            activeProcess.getAndSet(null)?.let { if (it.isAlive) runCatching { it.destroyForcibly() } }
-            activeJobId.compareAndSet(jobId, null)
             tempFiles.forEach { runCatching { it.delete() } }
+            synchronized(jobLock) {
+                val current = jobs.getValue(jobId)
+                val status = when {
+                    current.status == JobStatus.CANCELLING -> JobStatus.CANCELLED
+                    exitCode == 0 -> JobStatus.SUCCEEDED
+                    else -> JobStatus.FAILED
+                }
+                if (status == JobStatus.SUCCEEDED) {
+                    for ((artifact, staged) in collected) {
+                        artifacts[artifact.id] = artifact
+                        artifactFiles[artifact.id] = staged
+                        onArtifactCollected(artifact)
+                        emitEvent(jobId, JobEventType.ARTIFACT, "system", "Generated ${artifact.fileName}", artifact = artifact)
+                    }
+                } else {
+                    collected.forEach { (_, staged) -> staged.parentFile?.deleteRecursively() }
+                    diagnostics.forEach { emitEvent(jobId, JobEventType.DIAGNOSTIC, "system", it.summary, diagnostic = it) }
+                }
+                val finished = jobs.getValue(jobId).copy(
+                    status = status,
+                    exitCode = exitCode.takeUnless { status == JobStatus.CANCELLED },
+                    diagnostics = diagnostics,
+                    artifactIds = if (status == JobStatus.SUCCEEDED) collected.map { it.first.id } else emptyList(),
+                    finishedAtEpochMs = System.currentTimeMillis()
+                )
+                activeJobId.compareAndSet(jobId, null)
+                jobs[jobId] = finished
+                onJobUpdated(finished)
+                emitEvent(jobId, JobEventType.STATE, "system", if (status == JobStatus.CANCELLED) "Build stopped" else outcome, status)
+            }
         }
     }
 
@@ -586,11 +610,11 @@ internal class StandaloneBuildEngine(
         projectRoot: File,
         gradleTask: String,
         cfg: StandaloneRuntimeConfig
-    ): List<Artifact> {
+    ): List<Pair<Artifact, File>> {
         val moduleRel = request.module.split(":").filter { it.isNotBlank() }.joinToString("/")
         val outputsDir = File(projectRoot, if (moduleRel.isEmpty()) "build/outputs" else "$moduleRel/build/outputs")
-        if (!outputsDir.isDirectory) return emptyList()
 
+        val requiresSignature = request.task.isSignedGenerateTask || request.signing != null
         val found = mutableListOf<Pair<File, String>>()
         if (gradleTask == "bundleRelease") {
             File(outputsDir, "bundle").listFiles().orEmpty().filter { it.isDirectory && it.name.endsWith("Release", ignoreCase = true) }.forEach { dir ->
@@ -612,45 +636,63 @@ internal class StandaloneBuildEngine(
             }
         }
 
-        val collected = mutableListOf<Artifact>()
-        for ((src, variant) in found.distinctBy { it.first.canonicalPath }) {
-            val aid = "art-${UUID.randomUUID().toString().replace("-", "")}"
-            val outName = if (request.signing != null && src.extension == "apk") "${src.nameWithoutExtension.removeSuffix("-unsigned")}.apk" else src.name
-            val stagedDir = File(cfg.artifactsCacheDir, aid).apply { mkdirs() }
-            val staged = File(stagedDir, outName)
-            if (request.signing != null) {
-                signRelease(src, staged, request.signing!!, cfg)
-            } else {
-                src.copyTo(staged, overwrite = true)
+        val collected = mutableListOf<Pair<Artifact, File>>()
+        val staging = mutableListOf<File>()
+        val outputPath = outputsDir.canonicalFile.toPath()
+        val candidates = found.map { (file, variant) -> file.canonicalFile to variant }
+            .filter { (file, _) ->
+                file.toPath().startsWith(outputPath) && file.toPath().startsWith(projectRoot.canonicalFile.toPath())
             }
-            val verified = verifySignature(staged, cfg)
-            val artifact = Artifact(
-                id = aid,
-                jobId = jobId,
-                projectId = request.projectId,
-                variant = variant,
-                type = staged.extension.uppercase(),
-                fileName = staged.name,
-                relativeRef = src.relativeTo(projectRoot).invariantSeparatorsPath,
-                sizeBytes = staged.length(),
-                sha256 = Sha256Hasher.sha256Hex(staged),
-                signatureVerified = verified,
-                reusedFromUpToDate = false,
-                createdAtEpochMs = System.currentTimeMillis()
-            )
-            artifacts[aid] = artifact
-            artifactFiles[aid] = staged
-            emitEvent(jobId, JobEventType.ARTIFACT, "system", "Generated ${artifact.fileName}", artifact = artifact)
-            collected += artifact
+            .distinctBy { it.first.path }
+        check(!requiresSignature || candidates.isNotEmpty()) { "Gradle produced no release artifact to verify." }
+        try {
+            for ((src, variant) in candidates) {
+                if (jobs[jobId]?.status == JobStatus.CANCELLING) break
+                val aid = "art-${UUID.randomUUID().toString().replace("-", "")}"
+                val outName = if (request.signing != null && src.extension == "apk") "${src.nameWithoutExtension.removeSuffix("-unsigned")}.apk" else src.name
+                val stagedDir = File(cfg.artifactsCacheDir, aid).apply { mkdirs() }
+                staging += stagedDir
+                val staged = File(stagedDir, outName)
+                val signing = request.signing
+                if (signing != null) {
+                    signRelease(src, staged, signing, cfg)
+                } else {
+                    src.copyTo(staged, overwrite = true)
+                }
+                val verified = verifySignature(staged, cfg)
+                check(!requiresSignature || verified) { "Signature verification failed for $outName." }
+                val artifact = Artifact(
+                    id = aid,
+                    jobId = jobId,
+                    projectId = request.projectId,
+                    variant = variant,
+                    type = staged.extension.uppercase(),
+                    fileName = staged.name,
+                    relativeRef = src.relativeTo(projectRoot.canonicalFile).invariantSeparatorsPath,
+                    sizeBytes = staged.length(),
+                    sha256 = Sha256Hasher.sha256Hex(staged),
+                    signatureVerified = verified,
+                    reusedFromUpToDate = false,
+                    createdAtEpochMs = System.currentTimeMillis()
+                )
+                collected += artifact to staged
+            }
+        } catch (e: Exception) {
+            staging.forEach { it.deleteRecursively() }
+            throw e
         }
         return collected
     }
 
     private fun signRelease(source: File, output: File, signing: BuildSigning, cfg: StandaloneRuntimeConfig) {
-        val ksBytes = Base64.getDecoder().decode(signing.keyStoreBase64)
-        val tmpKs = File.createTempFile("narutama-ks-", ".jks", cfg.stateDir)
+        val tmpKs = Files.createTempFile(cfg.stateDir.toPath(), "narutama-ks-", ".jks").toFile()
         try {
-            tmpKs.writeBytes(ksBytes)
+            val ksBytes = Base64.getDecoder().decode(signing.keyStoreBase64)
+            try {
+                tmpKs.writeBytes(ksBytes)
+            } finally {
+                ksBytes.fill(0)
+            }
             val env = cfg.env.toMutableMap().apply {
                 put("NARUTAMA_KEYSTORE_PASS", signing.storePassword)
                 put("NARUTAMA_KEY_PASS", signing.keyPassword)
@@ -681,13 +723,23 @@ internal class StandaloneBuildEngine(
     private fun verifySignature(file: File, cfg: StandaloneRuntimeConfig): Boolean {
         val javaBin = File(cfg.javaHomeDir, "bin/java").absolutePath
         val argv = if (file.extension == "aab") {
-            listOf(javaBin, "-Duser.language=en", "--add-modules=jdk.jartool", "sun.security.tools.jarsigner.Main", "-verify", file.absolutePath)
+            listOf(
+                javaBin, "-Duser.language=en", "--add-modules=jdk.jartool",
+                "sun.security.tools.jarsigner.Main", "-verify", "-strict", file.absolutePath
+            )
         } else {
             val apksigner = findApksignerJar(cfg.sdkDir) ?: return false
             listOf(javaBin, "-cp", apksigner.absolutePath, "com.android.apksigner.ApkSignerTool", "verify", file.absolutePath)
         }
         val (rc, stdout, _) = StandaloneUtils.runCommand(argv, cfg.stateDir, cfg.env, 60)
-        return rc == 0 && (file.extension == "apk" || "jar verified." in stdout)
+        if (file.extension == "apk") return rc == 0
+        if (rc == 0) return stdout.lineSequence().any { it.trim() == "jar verified." }
+        // Upload keys may be self-signed. Keep the strict checks for unsigned entries and bad algorithms.
+        return rc == 4 && stdout.lineSequence().any { it.trim() == "jar verified, with signer errors." } &&
+            stdout.lineSequence().none { line ->
+                val message = line.lowercase()
+                "expired" in message || "not yet valid" in message || "disabled" in message
+            }
     }
 
     private fun findApksignerJar(sdkDir: File): File? =
@@ -730,7 +782,7 @@ internal class StandaloneBuildEngine(
         for (evicted in finished.drop(maxRetainedTerminalJobs)) {
             jobs.remove(evicted.id.value)
             jobEvents.remove(evicted.id.value)
-            jobStreams.remove(evicted.id.value)
+            jobUpdates.remove(evicted.id.value)
         }
     }
 
@@ -742,7 +794,7 @@ internal class StandaloneBuildEngine(
         status: JobStatus? = null,
         diagnostic: BuildDiagnostic? = null,
         artifact: Artifact? = null
-    ) {
+    ): Unit = synchronized(jobLock) {
         val snap = jobs[jobId] ?: return
         val nextSeq = snap.lastSeq + 1L
         val ev = JobEvent(
@@ -757,13 +809,11 @@ internal class StandaloneBuildEngine(
             artifact = artifact
         )
         jobs[jobId] = snap.copy(lastSeq = nextSeq)
-        jobEvents[jobId]?.let { dq ->
-            synchronized(dq) {
-                if (dq.size >= 1500) dq.removeFirst()
-                dq.addLast(ev)
-            }
+        jobEvents[jobId]?.let { events ->
+            if (events.size >= 1500) events.removeFirst()
+            events.addLast(ev)
         }
-        jobStreams[jobId]?.tryEmit(ev)
+        jobUpdates[jobId]?.value = nextSeq
     }
 
     companion object {
@@ -789,39 +839,6 @@ gradle.beforeProject { project ->
 }
 """
 
-        private const val OFFLINE_MAVEN_INIT_SCRIPT = """
-def localDirs = [
-    System.getenv('NARUTAMA_LOCAL_MAVEN_CACHE'),
-    System.getenv('NARUTAMA_MAVEN_REPO'),
-].findAll { it != null && !it.trim().isEmpty() }
- .collect { new File(it) }
- .findAll { it.isDirectory() }
-
-if (!localDirs.isEmpty()) {
-    def prependLocalRepos = { repos ->
-        localDirs.reverseEach { dir ->
-            def repo = repos.maven {
-                url = dir.toURI()
-                metadataSources { gradleMetadata(); mavenPom(); artifact() }
-            }
-            repos.remove(repo)
-            repos.addFirst(repo)
-        }
-    }
-    gradle.settingsEvaluated { settings ->
-        try { prependLocalRepos(settings.pluginManagement.repositories) } catch (Exception ignored) {}
-        try { prependLocalRepos(settings.dependencyResolutionManagement.repositories) } catch (Exception ignored) {}
-    }
-    gradle.beforeProject { project ->
-        try { prependLocalRepos(project.buildscript.repositories) } catch (Exception ignored) {}
-    }
-    gradle.projectsEvaluated {
-        gradle.rootProject.allprojects { project ->
-            try { if (!project.repositories.isEmpty()) prependLocalRepos(project.repositories) } catch (Exception ignored) {}
-        }
-    }
-}
-"""
         private const val BUILD_MODEL_SCRIPT = """
 import groovy.json.JsonOutput
 def modules = []

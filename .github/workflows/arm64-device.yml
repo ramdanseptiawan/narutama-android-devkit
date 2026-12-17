@@ -1,0 +1,37 @@
+name: ARM64 Device Smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      warm_runs:
+        description: Repeated warm builds per fixture
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm64-device-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, narutama-arm64-device]
+    timeout-minutes: 180
+    env:
+      DEVICE_SERIAL: ${{ vars.NARUTAMA_TEST_DEVICE_SERIAL }}
+      WARM_RUNS: ${{ inputs.warm_runs }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: runtime/device/arm64-smoke.sh "${DEVICE_SERIAL:?Set NARUTAMA_TEST_DEVICE_SERIAL}" "$RUNNER_TEMP/narutama-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$WARM_RUNS"
+        shell: bash
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: arm64-device-evidence
+          path: |
+            ${{ runner.temp }}/narutama-${{ github.run_id }}-${{ github.run_attempt }}/*.csv
+            ${{ runner.temp }}/narutama-${{ github.run_id }}-${{ github.run_attempt }}/*.txt
+          if-no-files-found: warn

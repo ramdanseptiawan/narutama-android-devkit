@@ -6,6 +6,10 @@ import id.narutama.devkit.core.model.BuildRequest
 import id.narutama.devkit.core.model.BuildTask
 import id.narutama.devkit.core.model.JobSnapshot
 import id.narutama.devkit.core.model.JobStatus
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -47,6 +51,118 @@ class StandaloneJavaHomeAndBuildEngineTest {
         val deadline = System.currentTimeMillis() + 5000
         while (!engine.getJob(job).status.isTerminal && System.currentTimeMillis() < deadline) Thread.sleep(25)
         return engine.getJob(job)
+    }
+
+    @Test
+    fun explicitEnvironmentDoesNotInheritHostPath() {
+        val builder = StandaloneUtils.processBuilder(listOf("/bin/sh"), mapOf("HOME" to "/runtime"))
+        assertFalse(builder.environment().containsKey("PATH"))
+        assertEquals("/runtime", builder.environment()["HOME"])
+    }
+
+    @Test
+    fun cancellationWhileQueuedPublishesTerminalEventAndReleasesBuildLock() = runBlocking {
+        val payload = temp.newFolder("cancel-payload")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("cancel-home"), payload, temp.newFolder("cancel-native"), emptyMap())
+        createFakeJdk(payload.resolve("jdk"), 17)
+        val project = temp.newFolder("cancel-project")
+        lateinit var engine: StandaloneBuildEngine
+        engine = StandaloneBuildEngine({ cfg }, onJobUpdated = { job ->
+            if (job.status == JobStatus.QUEUED) engine.cancelJob(job.id)
+        })
+
+        repeat(2) { attempt ->
+            val id = engine.startBuild(
+                BuildRequest("cancel", "agp90-api36-arm64", BuildTask.ASSEMBLE_DEBUG, idempotencyKey = "$attempt"),
+                project
+            )
+            val events = withTimeout(5_000) { engine.observeJob(id, 0).toList() }
+            assertEquals(listOf(JobStatus.CANCELLING, JobStatus.CANCELLED), events.map { it.status })
+            assertEquals(JobStatus.CANCELLED, engine.getJob(id).status)
+        }
+    }
+
+    @Test
+    fun cancellationDuringGradleReapsClientAndAllowsNextBuild() = runBlocking {
+        val payload = temp.newFolder("running-payload")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("running-home"), payload, temp.newFolder("running-native"), emptyMap())
+        val java = createFakeJdk(payload.resolve("jdk"), 17).resolve("bin/java")
+        val versionProbe = java.readText()
+        java.writeText(
+            """
+            #!/bin/sh
+            if [ "$1" = '-version' ]; then
+                echo 'openjdk version "17.0.1"' >&2
+                exit 0
+            fi
+            echo $$ > client.pid
+            echo 'Gradle started'
+            exec /bin/sleep 60
+            """.trimIndent() + "\n"
+        )
+        val engine = StandaloneBuildEngine({ cfg })
+        val project = temp.newFolder("running-project")
+        val request = BuildRequest("running", "agp90-api36-arm64", BuildTask.ASSEMBLE_DEBUG, idempotencyKey = "running")
+        val id = engine.startBuild(request, project)
+        withTimeout(5_000) { engine.observeJob(id, 0).first { it.message == "Gradle started" } }
+        val process = ProcessHandle.of(project.resolve("client.pid").readText().trim().toLong()).orElseThrow()
+
+        engine.cancelJob(id)
+
+        val events = withTimeout(5_000) { engine.observeJob(id, 0).toList() }
+        assertEquals(JobStatus.CANCELLED, events.last().status)
+        assertFalse(process.isAlive)
+        java.writeText(versionProbe)
+        val next = engine.startBuild(request.copy(idempotencyKey = "retry"), project)
+        val retry = withTimeout(5_000) { engine.observeJob(next, 0).toList() }
+        assertEquals(JobStatus.SUCCEEDED, retry.last().status)
+    }
+
+    @Test
+    fun stalledGradleTimesOutAndReportsOrderedEvents() = runBlocking {
+        val payload = temp.newFolder("timeout-payload")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("timeout-home"), payload, temp.newFolder("timeout-native"), emptyMap())
+        val jdk = createFakeJdk(payload.resolve("jdk"), 17)
+        jdk.resolve("bin/java").writeText(
+            """
+            #!/bin/sh
+            if [ "$1" = '-version' ]; then
+                echo 'openjdk version "17.0.1"' >&2
+                exit 0
+            fi
+            echo stdout
+            echo stderr >&2
+            exec /bin/sleep 60
+            """.trimIndent() + "\n"
+        )
+        val engine = StandaloneBuildEngine({ cfg }, gradleTimeoutMillis = 500)
+        val id = engine.startBuild(
+            BuildRequest("timeout", "agp90-api36-arm64", BuildTask.ASSEMBLE_DEBUG, idempotencyKey = "timeout"),
+            temp.newFolder("timeout-project")
+        )
+        val events = withTimeout(5_000) { engine.observeJob(id, 0).toList() }
+        assertEquals(events.indices.map { it + 1L }, events.map { it.seq })
+        assertTrue(events.any { it.message == "stdout" })
+        assertTrue(events.any { it.message == "stderr" })
+        assertEquals(JobStatus.FAILED, events.last().status)
+        assertEquals(124, engine.getJob(id).exitCode)
+        assertFalse(engine.isBuildActive())
+    }
+
+    @Test
+    fun signedBuildFailsWhenGradleProducesNoArtifact() = runBlocking {
+        val payload = temp.newFolder("unsigned-payload")
+        val cfg = StandaloneRuntimeConfig(temp.newFolder("unsigned-home"), payload, temp.newFolder("unsigned-native"), emptyMap())
+        createFakeJdk(payload.resolve("jdk"), 17)
+        val engine = StandaloneBuildEngine({ cfg })
+        val id = engine.startBuild(
+            BuildRequest("unsigned", "agp90-api36-arm64", BuildTask.GENERATE_SIGNED_APK, idempotencyKey = "unsigned"),
+            temp.newFolder("unsigned-project")
+        )
+        val events = withTimeout(5_000) { engine.observeJob(id, 0).toList() }
+        assertTrue(events.last().message.contains("no release artifact"))
+        assertEquals(JobStatus.FAILED, engine.getJob(id).status)
+        assertTrue(engine.listArtifacts(null).isEmpty())
     }
 
     @Test
@@ -194,6 +310,9 @@ class StandaloneJavaHomeAndBuildEngineTest {
         val sdkInit = cfg.stateDir.canonicalFile.resolve("narutama-bundled-build-tools.gradle")
         assertTrue(sdkInit.isFile)
         assertTrue(argv.zipWithNext().contains("--init-script" to sdkInit.path))
+        val mavenInit = cfg.stateDir.canonicalFile.resolve("narutama-offline-maven.gradle")
+        assertTrue(mavenInit.isFile)
+        assertTrue(argv.zipWithNext().contains("--init-script" to mavenInit.path))
         val registry = cfg.gradleHomeDir.canonicalFile.resolve("daemon/${toolchainViaSymlink.name}")
         assertTrue(argv.contains("-Dorg.gradle.daemon.registry.base=$registry"))
         assertTrue(argv.contains("-Dorg.gradle.java.home=${canonicalJdk17.path}"))
