@@ -2,7 +2,7 @@
 
 ## Application & Clean-Room Core
 - **Narutama Android DevKit, Clean-Room VT100/ANSI Terminal Buffer & Code Editor** — Original implementation in this repository, licensed under **Apache License 2.0**.
-- **AndroidX Jetpack Compose, Material 3, Adaptive Navigation Suite, Core SplashScreen, Lifecycle, DataStore, Core KTX** — Copyright The Android Open Source Project, licensed under **Apache License 2.0**.
+- **AndroidX Jetpack Compose, Material 3, Material Icons Extended, Adaptive Navigation Suite, Navigation 3, WindowManager, Activity Compose, Core SplashScreen, Lifecycle, DataStore, Core KTX** — Copyright The Android Open Source Project, licensed under **Apache License 2.0**.
 - **Kotlin Standard Library, Coroutines & Serialization** — Copyright JetBrains s.r.o., licensed under **Apache License 2.0**.
 - **OkHttp** — Copyright Square, Inc., licensed under **Apache License 2.0**.
 - **Sora Editor (`io.github.rosemoe:editor`)** — Copyright Rosemoe, licensed under **GNU Lesser General Public License v2.1 (LGPL-2.1)**.
@@ -19,3 +19,16 @@
 - **GNU C Library (`glibc 2.44` loader for Linux ARM64 CLIs)** — Licensed under **LGPLv2.1+**.
 - **Optional Bundled AI Agent Userland (`rg` ripgrep, `fd`, `jq`, `patch`, `diff`, `curl`, `openssh`)** — `ripgrep` (MIT / Unlicense), `fd` (MIT / Apache-2.0), `jq` (MIT), `curl` (MIT-derivative), `OpenSSH` (BSD), `GNU patch/diffutils` (GPLv3).
 - **SQLite JDBC ARM64 (`libsqlitejdbc.so`)** — Bundled with upstream `sqlite-jdbc-LICENSE` (Apache License 2.0).
+- **Android SDK 36 & Build Tools (`android.jar`, ARM64 `aapt2`)** — AOSP components are licensed under **Apache License 2.0**; Google-distributed SDK packages are governed by the **Android Software Development Kit License Agreement**. Verify upstream redistribution terms before publishing pre-bundled APK releases.
+
+## Optional Bundled AI Coding CLIs (Not Covered by Apache-2.0)
+When a developer opts to bundle native AI CLI binaries into a local payload (`runtime/standalone/bundle_agent_clis.py`), those binaries are **not** licensed under Apache-2.0 and remain subject to their respective upstream terms:
+- **Google Antigravity CLI (`agy`)** — Subject to Google terms of service / upstream license (integrated via `wallentx/antigravity-cli-termux` packaging).
+- **Anthropic Claude Code (`claude`)** — Proprietary binary; subject to Anthropic's commercial/consumer terms of service. Do not redistribute without authorization from Anthropic.
+- **OpenAI Codex (`codex`)** — Subject to OpenAI's upstream license and terms (integrated via `wallentx/codex-termux` packaging).
+
+## Test Dependencies (Not Shipped in Release APKs)
+- **JUnit 4** — Licensed under **Eclipse Public License 1.0 (EPL-1.0)**.
+- **AndroidX Test (`core`, `ext:junit`, `runner`, `espresso-core`)** — Licensed under **Apache License 2.0**.
+
+> Before publishing a standalone APK or runtime payload publicly, complete the [Standalone APK Release Evidence Checklist](release-evidence.md) to verify source-offer obligations (for GPLv2/GPLv3/LGPLv2.1 components) and redistribution rights for every bundled artifact.

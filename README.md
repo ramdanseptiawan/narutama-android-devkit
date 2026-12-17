@@ -22,7 +22,7 @@
 
 ## Overview
 
-**Narutama Android DevKit** is an adaptive, production-oriented Kotlin and Jetpack Compose mobile IDE that enables developers to create, clone, edit, compile, inspect Git diffs, deploy, and collaborate with real multi-provider AI coding CLIs—directly on **unrooted ARM64 Android devices** across phones, foldables, tablets, and Samsung DeX.
+**Narutama Android DevKit** is a Developer Preview of an adaptive Kotlin and Jetpack Compose mobile IDE that enables developers to create, clone, edit, compile, inspect Git diffs, deploy, and collaborate with real multi-provider AI coding CLIs—directly on **unrooted ARM64 Android devices** across phones, foldables, tablets, and Samsung DeX.
 
 Unlike bridge-based mobile coding tools that depend on external companion apps or loopback HTTP/WebSocket daemons, Narutama ships a **pure Kotlin in-process standalone runtime** (`StandaloneRuntimeBackend`) backed by a 16 KB-aligned JNI POSIX PTY bridge (`libnarutama_pty.so`), an offline-first ARM64 Gradle build engine, and W^X-compliant native launchers for OpenJDK HotSpot and glibc-linked AI CLIs (`agy`, `claude`, `codex`, `opencode`, in-process `api-agent`, and POSIX `bash`).
 
@@ -30,7 +30,9 @@ Unlike bridge-based mobile coding tools that depend on external companion apps o
 
 ## Download & System Requirements
 
-Pre-built 16 KB-aligned ARM64 standalone APKs and SHA-256 checksums are published under **[GitHub Releases](https://github.com/ramdanseptiawan/narutama-android-devkit/releases)**.
+Pre-built ARM64 standalone APKs, runtime payloads, and checksums are published under **[GitHub Releases](https://github.com/ramdanseptiawan/narutama-android-devkit/releases)**.
+
+> **Current Release Status:** Only the pinned base runtime payload ([`runtime-payload-v1`](https://github.com/ramdanseptiawan/narutama-android-devkit/releases/tag/runtime-payload-v1) — `narutama-arm64-payload-v1.zip`, ~1.03 GB) is currently published on GitHub Releases. A release-signed standalone APK is pending final signing and [redistribution review](docs/licenses/release-evidence.md); in the meantime, build the APK locally using the [instructions below](#building-the-standalone-apk).
 
 | Requirement | Minimum | Recommended / Reference Hardware |
 |---|---|---|
@@ -40,9 +42,13 @@ Pre-built 16 KB-aligned ARM64 standalone APKs and SHA-256 checksums are publishe
 | **Free Storage** | 4 GB free internal storage | 6 GB+ free (standalone JDK 17, SDK 36, Gradle & local Maven cache) |
 | **Network** | Fully offline after first cache warm for bundled templates | Internet required only for BYOA/BYOK cloud LLMs, Git remotes, or new dependencies |
 
-> **Verify download integrity before installing:**
+> **Verify download integrity before using:**
 > ```sh
-> shasum -a 256 -c Narutama-Standalone-ARM64-v1.0.0.apk.sha256
+> # Runtime payload (currently published)
+> shasum -a 256 -c narutama-arm64-payload-v1.zip.sha256
+>
+> # Standalone APK (when published)
+> shasum -a 256 -c Narutama-Standalone-ARM64-v<version>.apk.sha256
 > ```
 
 ---
@@ -272,6 +278,7 @@ narutama-android-devkit/
 ├── protocol/                    # OpenAPI 3.1 REST schema & binary/JSON WebSocket PTY spec
 ├── runtime/
 │   ├── standalone/              # ARM64 payload packager, offline Maven seeder, CLI bundler & 16 KB aligner
+│   ├── device/                  # On-device ARM64 smoke verification script (arm64-smoke.sh)
 │   └── bridge/                  # Bridge protocol regression tests & legacy reference utilities
 ├── registry/                    # Version-pinned compatibility & adapter manifests (registry-v1.json)
 ├── templates/                   # Certified Kotlin/Compose & Java/XML project template manifests
@@ -301,9 +308,10 @@ The standalone build installs under application ID `id.narutama.devkit.standalon
 ### 2. Custom ARM64 Payload & Offline-First Maven Seeding
 To build a custom ARM64 payload from scratch, use `runtime/standalone/package_dev_payload.py --help`. To pre-seed an offline Maven repository for clean offline template builds:
 
-1. Build both generated template examples once online using Gradle 9.1.0 and a dedicated Gradle user home:
+1. Build both generated template examples online using Gradle 9.1.0 and a dedicated Gradle user home. Include release tasks to cache AGP’s release lint dependencies:
    ```sh
-   gradle -g /path/to/fixture-gradle-home -p /path/to/generated-example :app:assembleDebug
+   gradle -g /path/to/fixture-gradle-home -p /path/to/generated-example \
+     :app:assembleDebug :app:assembleRelease :app:bundleRelease
    ```
 2. Merge the cached Maven artifacts into the ARM64 payload and assemble the APK:
    ```sh
@@ -333,6 +341,7 @@ python runtime/standalone/bundle_agent_clis.py `
 - Set `$ndkClang` to the Android NDK's `clang` / `clang.exe`.
 - The bundle integrates [Antigravity CLI (`wallentx/antigravity-cli-termux`)](https://github.com/wallentx/antigravity-cli-termux), [Codex CLI (`wallentx/codex-termux`)](https://github.com/wallentx/codex-termux), and the [Claude Code on Android (`ferrumclaudepilgrim/claude-code-android`)](https://github.com/ferrumclaudepilgrim/claude-code-android) glibc loader approach with Anthropic's original ARM64 binary.
 - Antigravity CLI requires an ARM64 CPU with LSE atomics (`HWCAP_ATOMICS`).
+- **Redistribution note:** Bundled AI CLI binaries (`agy`, `claude`, `codex`) are **not** licensed under Apache-2.0. Build these bundles for personal/local use only unless you have verified upstream redistribution rights (see [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md) and [`docs/licenses/release-evidence.md`](docs/licenses/release-evidence.md)).
 
 ### 4. 16 KB ELF Page Alignment & Signing (Android 15/16 Ready)
 Prepare uncompressed native libraries, align to 16 KB page boundaries (`zipalign -P 16`), sign with `apksigner`, and verify before release:
@@ -343,7 +352,11 @@ zipalign -P 16 -f 4 narutama-unsigned.apk narutama-aligned.apk
 apksigner sign --ks <keystore> --out Narutama-Standalone-ARM64.apk narutama-aligned.apk
 python3 runtime/standalone/align_native_apk.py verify Narutama-Standalone-ARM64.apk
 apksigner verify Narutama-Standalone-ARM64.apk
+python3 runtime/standalone/release_evidence.py Narutama-Standalone-ARM64.apk \
+  --build-tools "$ANDROID_HOME/build-tools/36.0.0" --output release-evidence
 ```
+
+Review the [release evidence and redistribution checklist](docs/licenses/release-evidence.md) before distributing an APK.
 
 ---
 
@@ -361,6 +374,22 @@ apksigner verify Narutama-Standalone-ARM64.apk
 
 ---
 
+## Browser Sign-In for Private Git Repositories
+
+To enable browser sign-in in the Clone dialog, add your registered application's public client ID to `local.properties` or pass it with `-P` when building.
+
+```properties
+narutamaGitHubOAuthClientId=YOUR_GITHUB_CLIENT_ID
+narutamaGitLabOAuthClientId=YOUR_GITLAB_APPLICATION_ID
+```
+
+- **GitHub.com** requires a [GitHub OAuth App](https://github.com/settings/developers) with device flow enabled. Narutama requests the `repo` scope for private repositories. The device flow does not use the callback URL.
+- **GitLab.com** requires a [public GitLab OAuth application](https://gitlab.com/-/user_settings/applications) with **Confidential** cleared, the `read_repository` scope, and the exact redirect URI `id.narutama.devkit.standalone://git-oauth/gitlab`. Sign-in grants clone and pull access. Use a PAT with `write_repository` for push.
+
+For GitLab, paste the HTTPS URL and select **Clone Read-Only**. When GitLab requires authorization, Narutama opens the browser. Approve access to return to Narutama and continue the clone automatically. For GitHub, select **Sign in to GitHub**, enter the one-time code in the browser, then return and select **Clone Read-Only**. OAuth credentials are stored in the Android Keystore-backed vault. The APK only needs client IDs. Keep client secrets out of the build.
+
+---
+
 ## Code Quality & Verification
 
 Continuous integration ([`.github/workflows/checks.yml`](.github/workflows/checks.yml)) validates Android unit tests, Android Lint, and Python runtime regression suites on every push and pull request. CodeFactor tracks ongoing maintainability metrics on `main`.
@@ -368,12 +397,12 @@ Continuous integration ([`.github/workflows/checks.yml`](.github/workflows/check
 Run the complete verification suite locally with JDK 17, Android SDK 36, and Python 3.12:
 
 ```sh
-./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug --continue
+./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug :app:compileDebugAndroidTestKotlin --continue
 python3 -B -m unittest discover -s runtime/bridge -v
 python3 -B -m unittest discover -s runtime/standalone -v
 ```
 
-Inspect module-level Android Lint reports at `<module>/build/reports/lint-results-debug.html`.
+Inspect module-level Android Lint reports at `<module>/build/reports/lint-results-debug.html`. Run the [ARM64 smoke suite](docs/compatibility/device-validation.md) on a dedicated Android device to verify the embedded runtime, repeated offline builds, and installation of the resulting APKs.
 
 ---
 
@@ -386,7 +415,9 @@ Inspect module-level Android Lint reports at `<module>/build/reports/lint-result
 | [Design System (`docs/design/DESIGN.md`)](docs/design/DESIGN.md) | Obsidian Forge OKLCH tokens, typography, and accessibility standards |
 | [Threat Model & Trust (`docs/security/threat-model-and-trust.md`)](docs/security/threat-model-and-trust.md) | Security boundaries, trust gates, and credential isolation model |
 | [Compatibility Matrix (`docs/compatibility/support-matrix.md`)](docs/compatibility/support-matrix.md) | Honest Compatibility Policy and runtime verification matrix |
+| [Engineering milestones](docs/compatibility/engineering-milestones.md) | Release gates and sequencing for runtime, toolchains, and developer workflows |
 | [Third-Party Notices (`docs/licenses/third-party-notices.md`)](docs/licenses/third-party-notices.md) | Open-source licenses and bundled component attributions |
+| [Release Evidence Checklist (`docs/licenses/release-evidence.md`)](docs/licenses/release-evidence.md) | Pre-release SBOM, signing, and redistribution verification checklist |
 
 ---
 
