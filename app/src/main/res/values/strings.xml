@@ -17,4 +17,6 @@
     <string name="action_cancel">Cancel</string>
     <string name="action_save_as_copy">Save As Copy</string>
     <string name="action_overwrite_disk">Overwrite Disk</string>
+    <string name="agents_select_project_first">Select a project first.</string>
+    <string name="agents_download_in_progress">%1$s is already downloading.</string>
 </resources>

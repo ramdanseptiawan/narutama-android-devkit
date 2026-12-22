@@ -1,13 +1,11 @@
 plugins {
-    alias(libs.plugins.android.library)
+    id("narutama.android.library")
     alias(libs.plugins.kotlin.serialization)
 }
 
 android {
     namespace = "id.narutama.devkit.core.runtimetermux"
-    compileSdk = 36
     defaultConfig {
-        minSdk = 31
         ndk { abiFilters.add("arm64-v8a") }
     }
     externalNativeBuild {
@@ -15,14 +13,6 @@ android {
             path = file("src/main/cpp/CMakeLists.txt")
         }
     }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
-kotlin {
-    jvmToolchain(17)
 }
 
 dependencies {
@@ -36,5 +26,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
+    implementation(libs.tukaani.xz)
     testImplementation(libs.junit)
 }

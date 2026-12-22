@@ -1205,18 +1205,41 @@ class StandaloneRuntimeBackend(
     override suspend fun listAgents(): List<AgentAdapterInfo> = withContext(ioDispatcher) {
         val cfg = requireConfig()
         val bundled = loadBundledAgents(cfg)
+        val companionMeta = CompanionAgentLinker.readLinkedMeta(cfg.toolchainRoot)
         AgentId.entries.map { agent ->
             val isShell = agent == AgentId.SHELL
             val isOpenAi = agent == AgentId.OPENAI_COMPATIBLE
             val binaryFile = File(cfg.toolchainRoot, "bin/${agent.cliBinary}")
-            val installed = isShell || isOpenAi || binaryFile.exists() || agent.id in bundled
+            val companion = companionMeta[agent.id]
+            val catalogEntry = AgentPackCatalog.UI_ENTRIES[agent]
+            val installed = isShell || isOpenAi || binaryFile.exists() || (agent.id in bundled && binaryFile.exists())
+            val sourceLabel = when {
+                isOpenAi -> "In-Process Kotlin OkHttp"
+                isShell -> "Narutama Standalone APK"
+                companion != null && installed -> "On-Device Companion Pack (${companion.packageName})"
+                installed -> "Narutama Standalone APK"
+                catalogEntry != null -> "Optional Companion Pack (${catalogEntry.upstreamLabel})"
+                else -> "Not bundled in this build"
+            }
+            val versionLabel = when {
+                isOpenAi -> "in-process-kotlin"
+                companion != null && installed -> companion.version
+                bundled[agent.id] != null -> bundled.getValue(agent.id)
+                bundled[agent.name] != null -> bundled.getValue(agent.name)
+                catalogEntry != null -> catalogEntry.version
+                else -> "bundled"
+            }
             AgentAdapterInfo(
                 agentId = agent,
                 adapterId = "${agent.id}-standalone",
-                pinnedVersion = bundled[agent.id] ?: if (isOpenAi) "in-process-kotlin" else "bundled",
+                pinnedVersion = versionLabel,
                 runtimeStrategy = if (isOpenAi) "In-Process Kotlin OkHttp" else "Native JNI PTY",
-                installSource = "Narutama Standalone APK",
-                compatibility = if (installed) CompatibilityStatus.VERIFIED else CompatibilityStatus.UNAVAILABLE,
+                installSource = sourceLabel,
+                compatibility = when {
+                    installed -> CompatibilityStatus.VERIFIED
+                    catalogEntry != null -> CompatibilityStatus.CANDIDATE
+                    else -> CompatibilityStatus.UNAVAILABLE
+                },
                 installerState = if (installed) InstallerState.READY else InstallerState.NOT_INSTALLED,
                 authState = if (isShell) AuthState.NOT_REQUIRED else AuthState.UNKNOWN,
                 requiresPty = true,

@@ -1,4 +1,5 @@
 pluginManagement {
+    includeBuild("build-logic")
     repositories {
         google()
         mavenCentral()
@@ -36,7 +37,6 @@ include(":core:terminal")
 include(":core:designsystem")
 
 // Feature modules (architecture.md §5.2)
-include(":feature:home")
 include(":feature:projects")
 include(":feature:workspace")
 include(":feature:environment")

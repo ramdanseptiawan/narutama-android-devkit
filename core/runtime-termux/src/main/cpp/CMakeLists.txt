@@ -17,3 +17,15 @@ set_target_properties(
     OUTPUT_NAME "libnarutama_jvm_launcher.so"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
 )
+
+# Source-built 16 KB-aligned ARM64 AI CLI launcher (codex, claude, agy) so on-demand
+# companion agent packs work even when the base APK ships without bundled AI CLIs.
+add_executable(narutama_cli_launcher ../../../../../runtime/standalone/agent-launcher.c)
+target_compile_options(narutama_cli_launcher PRIVATE -Wall -Wextra -O2 -fPIE)
+target_link_options(narutama_cli_launcher PRIVATE -pie -Wl,-z,max-page-size=16384)
+set_target_properties(
+    narutama_cli_launcher
+    PROPERTIES
+    OUTPUT_NAME "libnarutama_cli_launcher.so"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+)

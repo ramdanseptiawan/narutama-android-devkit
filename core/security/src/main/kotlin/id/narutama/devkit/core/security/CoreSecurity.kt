@@ -159,7 +159,7 @@ class GitCredentialVault(private val context: Context, private val browserAuth: 
             val provider = GitOAuthProvider.forHost(httpsRemote.host)
                 ?.takeIf { httpsRemote.port == -1 || httpsRemote.port == 443 }
             val canUseOAuth = provider != null && !(forPush && provider == GitOAuthProvider.GITLAB)
-            val oauthToken = if (enteredPat == null && canUseOAuth && provider != null) {
+            val oauthToken = if (enteredPat == null && canUseOAuth) {
                 browserAuth?.accessToken(provider)
             } else null
             val token = enteredPat ?: oauthToken ?: readPatForUrl(httpsRemote.host)

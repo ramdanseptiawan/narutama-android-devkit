@@ -21,6 +21,9 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
         <package android:name="id.narutama.devkit.pack.agents" />
+        <package android:name="id.narutama.devkit.pack.codex" />
+        <package android:name="id.narutama.devkit.pack.claude" />
+        <package android:name="id.narutama.devkit.pack.agy" />
         <package android:name="id.narutama.devkit.pack.jdk21" />
     </queries>
 

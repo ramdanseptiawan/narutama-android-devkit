@@ -48,7 +48,41 @@ data class EditorDraftRecord(
 class NarutamaDatabase(
     context: Context,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) : SQLiteOpenHelper(context.applicationContext, "narutama_devkit.db", null, 1) {
+) : SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, SCHEMA_VERSION) {
+
+    internal data class Migration(
+        val fromVersion: Int,
+        val toVersion: Int,
+        val statements: List<String>
+    )
+
+    companion object {
+        const val DATABASE_NAME = "narutama_devkit.db"
+        const val SCHEMA_VERSION = 2
+
+        internal val MIGRATIONS: List<Migration> = listOf(
+            Migration(
+                fromVersion = 1,
+                toVersion = 2,
+                statements = listOf(
+                    "CREATE INDEX IF NOT EXISTS idx_artifacts_project_created ON artifacts(project_id, created_at DESC)",
+                    "CREATE INDEX IF NOT EXISTS idx_editor_drafts_project_path ON editor_drafts(project_id, relative_path)"
+                )
+            )
+        )
+
+        internal fun migrationStatements(oldVersion: Int, newVersion: Int): List<String> {
+            val sql = mutableListOf<String>()
+            var current = oldVersion
+            while (current < newVersion) {
+                val next = MIGRATIONS.firstOrNull { it.fromVersion == current }
+                    ?: error("Missing NarutamaDatabase migration from version $current to $newVersion")
+                sql += next.statements
+                current = next.toVersion
+            }
+            return sql
+        }
+    }
 
     private val invalidations = MutableSharedFlow<String>(extraBufferCapacity = 32)
 
@@ -171,6 +205,7 @@ class NarutamaDatabase(
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_artifacts_project_created ON artifacts(project_id, created_at DESC)")
         db.execSQL(
             """
             CREATE TABLE terminal_sessions (
@@ -198,6 +233,7 @@ class NarutamaDatabase(
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_editor_drafts_project_path ON editor_drafts(project_id, relative_path)")
         db.execSQL(
             """
             CREATE TABLE doctor_checks (
@@ -212,7 +248,13 @@ class NarutamaDatabase(
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        val statements = migrationStatements(oldVersion, newVersion)
+        if (statements.isEmpty()) return
+        db.transaction(exclusive = true) {
+            statements.forEach { execSQL(it) }
+        }
+    }
 
     /**
      * Reconciles stale jobs after process death without auto-restarting commands (architecture.md §14).
@@ -281,7 +323,6 @@ class NarutamaDatabase(
     }
 
     fun observeProjects(): Flow<List<Project>> = flow {
-        emit(listProjects())
         invalidations.onStart { emit("projects") }.collect { table ->
             if (table == "projects") emit(listProjects())
         }

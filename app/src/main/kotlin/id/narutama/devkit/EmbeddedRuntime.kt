@@ -39,6 +39,8 @@ internal class EmbeddedRuntime(private val context: Context) {
 
     fun bundledAdbBinary(): File? = preparedConfig?.toolchainRoot?.resolve("bin/adb")
 
+    fun currentConfigOrNull(): StandaloneRuntimeConfig? = preparedConfig
+
     suspend fun prepareRuntimeConfig(
         onProgress: (RuntimeStartupProgress) -> Unit = {}
     ): StandaloneRuntimeConfig = withContext(Dispatchers.IO) {

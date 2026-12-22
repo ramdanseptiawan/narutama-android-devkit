@@ -428,6 +428,36 @@ data class AgentAdapterInfo(
     val transparencyNotice: String
 )
 
+/**
+ * Metadata for an optional on-device built AI CLI companion APK pack.
+ * Displayed in the Agents download dialog before downloading directly from upstream.
+ */
+@Serializable
+data class AgentPackCatalogEntry(
+    val agentId: AgentId,
+    val packageName: String,
+    val displayName: String,
+    val version: String,
+    val approxDownloadSize: String,
+    val approxInstalledSize: String,
+    val upstreamLabel: String,
+    val upstreamUrl: String,
+    val licenseNote: String,
+    val hardwareNote: String? = null
+)
+
+/**
+ * Live progress state for downloading, packaging, and signing an on-device agent pack.
+ */
+data class AgentPackInstallState(
+    val agentId: AgentId,
+    val phaseLabel: String,
+    val progress: Float? = null,
+    val detail: String? = null,
+    val error: String? = null,
+    val isWorking: Boolean = true
+)
+
 @JvmInline
 @Serializable
 value class TerminalId(val value: String)

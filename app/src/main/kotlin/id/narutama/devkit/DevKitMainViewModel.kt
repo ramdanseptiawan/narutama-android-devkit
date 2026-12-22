@@ -34,6 +34,7 @@ import id.narutama.devkit.core.model.GitStashEntry
 import id.narutama.devkit.core.model.GitStatus
 import id.narutama.devkit.core.model.WirelessAdbSummary
 import id.narutama.devkit.core.model.InstalledComponent
+import id.narutama.devkit.core.model.AgentPackCatalogEntry
 import id.narutama.devkit.core.model.InstallerState
 import id.narutama.devkit.core.model.JobEvent
 import id.narutama.devkit.core.model.JobId
@@ -52,6 +53,8 @@ import id.narutama.devkit.core.model.TerminalRequest
 import id.narutama.devkit.core.model.TerminalSession
 import id.narutama.devkit.core.model.TerminalSessionState
 import id.narutama.devkit.core.model.ToolchainProfile
+import androidx.core.content.FileProvider
+import id.narutama.devkit.core.model.AgentPackInstallState
 import id.narutama.devkit.core.model.TrustState
 import id.narutama.devkit.core.common.SecretRedactor
 import id.narutama.devkit.core.common.verifyStagedApk
@@ -69,6 +72,8 @@ import id.narutama.devkit.core.runtimetermux.mcp.LocalWorkspaceMcpServer
 import id.narutama.devkit.core.runtimetermux.mcp.McpBuildDiagnosticItem
 import id.narutama.devkit.core.runtimetermux.mcp.McpGitStatusSnapshot
 import id.narutama.devkit.core.runtimetermux.mcp.McpProjectModelSnapshot
+import id.narutama.devkit.core.runtimetermux.standalone.AgentPackCatalog
+import id.narutama.devkit.core.runtimetermux.standalone.CompanionAgentLinker
 import id.narutama.devkit.core.security.CompanionPackInspection
 import id.narutama.devkit.core.security.CompanionToolingPackVerifier
 import id.narutama.devkit.core.security.GitLabAuthorization
@@ -165,6 +170,8 @@ data class DevKitUiState(
     val mcpServerEnabled: Boolean = false,
     val mcpEndpointUrl: String = "",
     val companionPacks: List<CompanionPackInspection> = emptyList(),
+    val agentPackInstallStates: Map<AgentId, AgentPackInstallState> = emptyMap(),
+    val pendingAgentDownload: AgentPackCatalogEntry? = null,
     val projectSymbols: List<Pair<String, BuildLogLocation>> = emptyList()
 )
 
@@ -177,17 +184,9 @@ class DevKitMainViewModel(
     private val telemetryReader = container.telemetryReader
     private val runTargets = appContext.getSharedPreferences("project_run_targets", Context.MODE_PRIVATE)
     private val savedTabPrefs = appContext.getSharedPreferences("workspace_open_tabs", Context.MODE_PRIVATE)
-    private val editorWrites = Mutex()
-    private val diagnosticWrites = Mutex()
-    private val terminalAttaches = Mutex()
     private var runtimeStartup: Job? = null
-    private var ptyRefreshJob: Job? = null
-    private var searchJob: Job? = null
     private var pendingGitLabClone: PendingGitLabClone? = null
-    private var remoteBranchRequest = 0
-    private var branchCheckout: Job? = null
     private var thermalListener: android.os.PowerManager.OnThermalStatusChangedListener? = null
-    private val projectSymbolIndex = ProjectSymbolIndex()
     private val localMcpServer by lazy {
         LocalWorkspaceMcpServer(
             object : LocalWorkspaceMcpContextProvider {
@@ -241,7 +240,12 @@ class DevKitMainViewModel(
     private val _uiState = MutableStateFlow(
         run {
             val phantom = telemetryReader.probePhantomProcessRisk()
-            val packs = runCatching { CompanionToolingPackVerifier.discoverVerifiedPacks(appContext) }.getOrDefault(emptyList())
+            val packs = runCatching {
+                CompanionToolingPackVerifier.discoverVerifiedPacks(
+                    appContext,
+                    container.companionPackKeyVault.readTrustedCertSha256Set()
+                )
+            }.getOrDefault(emptyList())
             DevKitUiState(
                 telemetry = telemetryReader.readDeviceTelemetry(),
                 phantomProcessAtRisk = phantom.atRisk,
@@ -260,14 +264,63 @@ class DevKitMainViewModel(
     private val _debugApkInstall = MutableStateFlow<DebugApkInstall?>(null)
     val debugApkInstall = _debugApkInstall.asStateFlow()
 
-    private val terminalBuffers = ConcurrentHashMap<String, VtAnsiTerminalBuffer>()
-    private val activeConnections = ConcurrentHashMap<String, TerminalConnection>()
-    private data class ProjectEditor(val tabs: List<OpenEditorTab>, val activePath: String?)
-    private val inactiveProjectEditors = mutableMapOf<String, ProjectEditor>()
-    private var openFileJob: Job? = null
+    private val agentPackJobs = ConcurrentHashMap<AgentId, Job>()
     private var pendingArtifactForSafExport: Artifact? = null
     private var pendingProjectForSafExport: Project? = null
     private var pendingProjectFolder: Project? = null
+
+    private val editorController: WorkspaceEditorController = WorkspaceEditorController(
+        scope = viewModelScope,
+        backend = backend,
+        draftStore = object : EditorDraftStore {
+            override suspend fun readDraft(projectId: String, relativePath: String) =
+                container.database.readEditorDraft(projectId, relativePath)
+
+            override suspend fun saveDraft(draft: EditorDraftRecord) {
+                container.database.saveEditorDraft(draft)
+            }
+
+            override suspend fun clearDraft(projectId: String, relativePath: String) {
+                container.database.clearEditorDraft(projectId, relativePath)
+            }
+        },
+        tabPersistence = object : OpenTabPersistence {
+            override fun readSavedPaths(projectId: String): List<String> =
+                savedTabPrefs.getString(projectId, null)?.split('\n').orEmpty()
+
+            override fun savePaths(projectId: String, paths: List<String>) {
+                savedTabPrefs.edit { putString(projectId, paths.joinToString("\n")) }
+            }
+        },
+        uiState = _uiState,
+        postMessage = ::postMessage,
+        refreshGitAndTree = { projectId -> gitController.refreshGitAndTree(projectId) }
+    )
+
+    private val gitController: GitWorkflowController = GitWorkflowController(
+        scope = viewModelScope,
+        backend = backend,
+        uiState = _uiState,
+        editorWrites = editorController.editorWrites,
+        postMessage = ::postMessage,
+        reloadTabFromDisk = editorController::reloadTabFromDisk,
+        refreshTabsAfterCheckout = editorController::refreshTabsAfterCheckout,
+        generateEd25519SshKey = { container.standaloneBackend.generateEd25519SshKey() }
+    )
+
+    private val terminalController = TerminalSessionController(
+        scope = viewModelScope,
+        backend = backend,
+        uiState = _uiState,
+        readOpenAiConfig = { container.openAiAgentSettings.read() },
+        saveOpenAiConfig = { baseUrl, model, apiKey -> container.openAiAgentSettings.save(baseUrl, model, apiKey) },
+        selectProjectFirstMessage = { appContext.getString(R.string.agents_select_project_first) },
+        downloadInProgressMessage = { name -> appContext.getString(R.string.agents_download_in_progress, name) },
+        postMessage = ::postMessage,
+        navigateTo = ::navigateTo,
+        downloadAndInstallAgentPack = ::downloadAndInstallAgentPack,
+        refreshGitAndTree = { projectId -> gitController.refreshGitAndTree(projectId) }
+    )
 
     init {
         viewModelScope.launch {
@@ -419,17 +472,20 @@ class DevKitMainViewModel(
 
     private fun DevKitUiState.withWorkspace(project: Project?): DevKitUiState {
         if (activeProject?.id == project?.id) return copy(activeProject = project)
-        openFileJob?.cancel()
-        remoteBranchRequest += 1
-        activeProject?.let { inactiveProjectEditors[it.id] = ProjectEditor(openEditorTabs, activeEditorTabPath) }
-        val editor = project?.let { inactiveProjectEditors.remove(it.id) }
+        gitController.onProjectSwitched()
+        val (restoredTabs, restoredActivePath) = editorController.stashAndRestoreForProjectSwitch(
+            previousProjectId = activeProject?.id,
+            previousTabs = openEditorTabs,
+            previousActivePath = activeEditorTabPath,
+            nextProjectId = project?.id
+        )
         return copy(
             activeProject = project,
             buildModel = null,
             runTarget = null,
             workspaceFilesFlat = emptyList(),
-            openEditorTabs = editor?.tabs.orEmpty(),
-            activeEditorTabPath = editor?.activePath,
+            openEditorTabs = restoredTabs,
+            activeEditorTabPath = restoredActivePath,
             pendingCloseTabPath = null,
             diskVersionToReview = null,
             aiFixIterationsUsed = 0,
@@ -447,18 +503,6 @@ class DevKitMainViewModel(
             searchInProgress = false,
             logcatLines = emptyList()
         )
-    }
-
-    private fun updateEditorTabs(projectId: String, transform: (List<OpenEditorTab>) -> List<OpenEditorTab>) {
-        if (_uiState.value.activeProject?.id == projectId) {
-            _uiState.update { it.copy(openEditorTabs = transform(it.openEditorTabs)) }
-        } else {
-            inactiveProjectEditors[projectId]?.let { editor ->
-                val tabs = transform(editor.tabs)
-                val activePath = editor.activePath?.takeIf { path -> tabs.any { it.relativePath == path } }
-                inactiveProjectEditors[projectId] = ProjectEditor(tabs, activePath ?: tabs.lastOrNull()?.relativePath)
-            }
-        }
     }
 
     private suspend fun loadWorkspaceForProject(project: Project, openMainFile: Boolean) {
@@ -485,22 +529,8 @@ class DevKitMainViewModel(
         loadBuildModel(project)
         if (_uiState.value.activeProject?.id != project.id) return
 
-        if (openMainFile && openFileJob?.isActive != true && _uiState.value.openEditorTabs.isEmpty()) {
-            val existingPaths = flatFiles.filterNot { it.isDirectory }.mapTo(mutableSetOf()) { it.relativePath }
-            val restoredPaths = savedTabPrefs.getString(project.id, null)
-                ?.split('\n')
-                ?.filter { it.isNotBlank() && it in existingPaths }
-                .orEmpty()
-            if (restoredPaths.isNotEmpty()) {
-                restoredPaths.take(6).forEach { openFileTab(it) }
-            } else {
-                val defaultFile = flatFiles.firstOrNull { !it.isDirectory && (it.name == "MainActivity.kt" || it.name == "MainActivity.java") }
-                    ?: flatFiles.firstOrNull { !it.isDirectory && it.name == "README.md" }
-                    ?: flatFiles.firstOrNull { !it.isDirectory }
-                if (defaultFile != null) {
-                    openFileTab(defaultFile.relativePath)
-                }
-            }
+        if (openMainFile) {
+            editorController.restoreOrOpenDefaultTabs(project, flatFiles)
         }
 
         if (_uiState.value.activeTerminalId == null) {
@@ -510,644 +540,43 @@ class DevKitMainViewModel(
         }
     }
 
-    fun openFileTab(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        openFileJob?.cancel()
-        val existing = _uiState.value.openEditorTabs.firstOrNull { it.relativePath == relativePath }
-        if (existing != null) {
-            _uiState.update { it.copy(activeEditorTabPath = relativePath) }
-            return
-        }
-        openFileJob = viewModelScope.launch {
-            try {
-                val tab = editorWrites.withLock {
-                    val snap = backend.readFile(proj.id, relativePath)
-                    val readOnly = snap.isReadOnlyLargeFile || snap.isBinary
-                    val draft = container.database.readEditorDraft(proj.id, snap.relativePath)
-                        ?.takeIf { it.draftContent != snap.content }
-                    OpenEditorTab(
-                        relativePath = snap.relativePath,
-                        content = draft?.draftContent ?: snap.content,
-                        baseRevision = draft?.baseRevision ?: snap.revision,
-                        isDirty = draft != null,
-                        isReadOnly = readOnly,
-                        conflictExternalRevision = draft?.let { snap.revision.takeIf { revision -> revision != it.baseRevision } }
-                    )
-                }
-                _uiState.update {
-                    if (it.activeProject?.id != proj.id) it else {
-                        val updatedTabs = it.openEditorTabs + tab
-                        savedTabPrefs.edit { putString(proj.id, updatedTabs.joinToString("\n") { t -> t.relativePath }) }
-                        it.copy(
-                            openEditorTabs = updatedTabs,
-                            activeEditorTabPath = tab.relativePath
-                        )
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (_uiState.value.activeProject?.id == proj.id) postMessage("Open file error: ${e.message}")
-            }
-        }
-    }
+    fun openFileTab(relativePath: String) = editorController.openFileTab(relativePath)
+    fun closeFileTab(relativePath: String) = editorController.closeFileTab(relativePath)
+    fun cancelCloseFileTab() = editorController.cancelCloseFileTab()
+    fun confirmCloseFileTab(save: Boolean) = editorController.confirmCloseFileTab(save)
+    fun editTabContent(relativePath: String, newContent: String) = editorController.editTabContent(relativePath, newContent)
+    fun saveActiveFile() = editorController.saveActiveFile()
+    fun reviewDiskVersion(relativePath: String) = editorController.reviewDiskVersion(relativePath)
+    fun dismissDiskVersion() = editorController.dismissDiskVersion()
+    fun useReviewedDiskRevision() = editorController.useReviewedDiskRevision()
+    fun saveConflictDraftAsCopy() = editorController.saveConflictDraftAsCopy()
+    fun reloadTabFromDisk(relativePath: String) = editorController.reloadTabFromDisk(relativePath)
+    fun createNewWorkspaceFile(relativePath: String) = editorController.createNewWorkspaceFile(relativePath)
+    fun createNewWorkspaceFolder(relativePath: String) = editorController.createNewWorkspaceFolder(relativePath)
+    fun renameWorkspaceFile(fromPath: String, toPath: String) = editorController.renameWorkspaceFile(fromPath, toPath)
+    fun searchInFiles(query: String, caseSensitive: Boolean) = editorController.searchInFiles(query, caseSensitive)
+    fun deleteWorkspaceFile(relativePath: String) = editorController.deleteWorkspaceFile(relativePath)
 
-    fun closeFileTab(relativePath: String) {
-        val tab = _uiState.value.openEditorTabs.firstOrNull { it.relativePath == relativePath } ?: return
-        if (tab.isDirty) {
-            _uiState.update { it.copy(pendingCloseTabPath = relativePath) }
-        } else {
-            removeActiveTab(relativePath)
-        }
-    }
-
-    fun cancelCloseFileTab() = _uiState.update { it.copy(pendingCloseTabPath = null) }
-
-    fun confirmCloseFileTab(save: Boolean) {
-        val state = _uiState.value
-        val project = state.activeProject ?: return
-        val path = state.pendingCloseTabPath ?: return
-        cancelCloseFileTab()
-        viewModelScope.launch {
-            try {
-                editorWrites.withLock {
-                    val tab = projectTabs(project.id).firstOrNull { it.relativePath == path } ?: return@withLock
-                    if (save && (!writeEditorTab(project.id, tab) || projectTabs(project.id).any { it.relativePath == path && it.isDirty })) {
-                        _uiState.update { if (it.activeProject?.id == project.id) it.copy(activeEditorTabPath = path) else it }
-                        return@withLock
-                    }
-                    if (!save) container.database.clearEditorDraft(project.id, path)
-                    if (_uiState.value.activeProject?.id == project.id) removeActiveTab(path)
-                    else updateEditorTabs(project.id) { tabs -> tabs.filterNot { it.relativePath == path } }
-                }
-                if (save) refreshGitAndTree(project.id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage(e.message ?: "Could not close the file.")
-            }
-        }
-    }
-
-    private fun removeActiveTab(relativePath: String) {
-        _uiState.update { st ->
-            val nextTabs = st.openEditorTabs.filterNot { it.relativePath == relativePath }
-            st.activeProject?.let { proj ->
-                savedTabPrefs.edit { putString(proj.id, nextTabs.joinToString("\n") { t -> t.relativePath }) }
-            }
-            val nextActive = if (st.activeEditorTabPath == relativePath) {
-                nextTabs.lastOrNull()?.relativePath
-            } else st.activeEditorTabPath
-            st.copy(openEditorTabs = nextTabs, activeEditorTabPath = nextActive)
-        }
-    }
-
-    fun editTabContent(relativePath: String, newContent: String) {
-        val proj = _uiState.value.activeProject ?: return
-        _uiState.update { st ->
-            st.copy(
-                openEditorTabs = st.openEditorTabs.map { tab ->
-                    if (tab.relativePath == relativePath) tab.copy(content = newContent, isDirty = true)
-                    else tab
-                }
-            )
-        }
-        viewModelScope.launch {
-            try {
-                editorWrites.withLock {
-                    val tab = projectTabs(proj.id).firstOrNull { it.relativePath == relativePath && it.isDirty }
-                    if (tab?.content == newContent) persistEditorDraft(proj.id, tab)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage(e.message ?: "Could not preserve the draft.")
-            }
-        }
-    }
-
-    private suspend fun persistEditorDraft(projectId: String, tab: OpenEditorTab) {
-        container.database.saveEditorDraft(
-            EditorDraftRecord(
-                id = "${projectId}_${tab.relativePath}",
-                projectId = projectId,
-                relativePath = tab.relativePath,
-                baseRevision = tab.baseRevision,
-                draftContent = tab.content,
-                updatedAtEpochMs = System.currentTimeMillis()
-            )
-        )
-    }
-
-    fun saveActiveFile() {
-        val proj = _uiState.value.activeProject ?: return
-        val activePath = _uiState.value.activeEditorTabPath ?: return
-        viewModelScope.launch {
-            try {
-                val saved = editorWrites.withLock {
-                    val tab = projectTabs(proj.id).firstOrNull { it.relativePath == activePath } ?: return@launch
-                    writeEditorTab(proj.id, tab)
-                }
-                if (saved) {
-                    refreshGitAndTree(proj.id)
-                    postMessage("Saved ${activePath.substringAfterLast('/')}")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage("Save failed: ${e.message}")
-            }
-        }
-    }
-
-    private fun projectTabs(projectId: String): List<OpenEditorTab> =
-        _uiState.value.let { state ->
-            if (state.activeProject?.id == projectId) state.openEditorTabs
-            else inactiveProjectEditors[projectId]?.tabs.orEmpty()
-        }
-
-    private suspend fun writeEditorTab(projectId: String, tab: OpenEditorTab): Boolean {
-        val revision = try {
-            backend.writeFile(projectId, tab.relativePath, tab.content, tab.baseRevision)
-        } catch (conflict: DevKitException.ConflictRevisionException) {
-            updateEditorTabs(projectId) { tabs ->
-                tabs.map { if (it.relativePath == tab.relativePath) it.copy(conflictExternalRevision = conflict.actualRevision) else it }
-            }
-            return false
-        }
-        updateEditorTabs(projectId) { tabs ->
-            tabs.map {
-                if (it.relativePath == tab.relativePath) it.copy(
-                    baseRevision = revision.revision, isDirty = it.content != tab.content, conflictExternalRevision = null
-                ) else it
-            }
-        }
-        val remainingDraft = projectTabs(projectId).firstOrNull { it.relativePath == tab.relativePath && it.isDirty }
-        if (remainingDraft != null) persistEditorDraft(projectId, remainingDraft)
-        else container.database.clearEditorDraft(projectId, tab.relativePath)
-        return true
-    }
-
-    fun reviewDiskVersion(relativePath: String) {
-        val project = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            try {
-                val file = backend.readFile(project.id, relativePath)
-                _uiState.update { if (it.activeProject?.id == project.id) it.copy(diskVersionToReview = file) else it }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage(e.message ?: "Could not read the file on disk.")
-            }
-        }
-    }
-
-    fun dismissDiskVersion() = _uiState.update { it.copy(diskVersionToReview = null) }
-
-    fun useReviewedDiskRevision() {
-        val file = _uiState.value.diskVersionToReview ?: return
-        if (file.isBinary || file.isReadOnlyLargeFile) return
-        dismissDiskVersion()
-        viewModelScope.launch {
-            editorWrites.withLock {
-                updateEditorTabs(file.projectId) { tabs ->
-                    tabs.map { tab ->
-                        if (tab.relativePath == file.relativePath) {
-                            tab.copy(baseRevision = file.revision, conflictExternalRevision = null)
-                        } else tab
-                    }
-                }
-                projectTabs(file.projectId).firstOrNull { it.relativePath == file.relativePath && it.isDirty }
-                    ?.let { persistEditorDraft(file.projectId, it) }
-            }
-        }
-    }
-
-    fun saveConflictDraftAsCopy() {
-        val file = _uiState.value.diskVersionToReview ?: return
-        val tab = projectTabs(file.projectId).firstOrNull { it.relativePath == file.relativePath } ?: return
-        dismissDiskVersion()
-        val dir = file.relativePath.substringBeforeLast('/', "")
-        val base = file.relativePath.substringAfterLast('/')
-        val dot = base.lastIndexOf('.')
-        val copyName = if (dot > 0) "${base.substring(0, dot)}.conflict${base.substring(dot)}" else "$base.conflict"
-        val copyPath = if (dir.isEmpty()) copyName else "$dir/$copyName"
-        viewModelScope.launch {
-            runCatching {
-                backend.performFileAction(file.projectId, FileAction.CreateFile(copyPath, tab.content))
-                refreshGitAndTree(file.projectId)
-                if (_uiState.value.activeProject?.id == file.projectId) openFileTab(copyPath)
-                postMessage("Saved draft copy as $copyName")
-            }.onFailure { postMessage("Save copy failed: ${it.message}") }
-        }
-    }
-
-    fun reloadTabFromDisk(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                editorWrites.withLock {
-                    val snap = backend.readFile(proj.id, relativePath)
-                    container.database.clearEditorDraft(proj.id, relativePath)
-                    updateEditorTabs(proj.id) { tabs ->
-                        tabs.map {
-                            if (it.relativePath == relativePath) {
-                                it.copy(content = snap.content, baseRevision = snap.revision, isDirty = false,
-                                    isReadOnly = snap.isBinary || snap.isReadOnlyLargeFile, conflictExternalRevision = null)
-                            } else it
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fun createNewWorkspaceFile(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.performFileAction(
-                    proj.id,
-                    FileAction.CreateFile(
-                        relativePath = relativePath,
-                        initialContent = proj.packageName.takeIf(String::isNotBlank)?.let { "package $it\n\n" }.orEmpty()
-                    )
-                )
-                refreshGitAndTree(proj.id)
-                if (_uiState.value.activeProject?.id == proj.id) openFileTab(relativePath)
-            }.onFailure { postMessage("Create file failed: ${it.message}") }
-        }
-    }
-
-    fun createNewWorkspaceFolder(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.performFileAction(proj.id, FileAction.CreateDirectory(relativePath))
-                refreshGitAndTree(proj.id)
-                postMessage("Created folder '$relativePath'.")
-            }.onFailure { postMessage("Create folder failed: ${it.message}") }
-        }
-    }
-
-    fun renameWorkspaceFile(fromPath: String, toPath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.performFileAction(proj.id, FileAction.Rename(fromPath, toPath))
-                updateEditorTabs(proj.id) { tabs ->
-                    tabs.map { if (it.relativePath == fromPath) it.copy(relativePath = toPath) else it }
-                }
-                _uiState.update { st ->
-                    if (st.activeProject?.id == proj.id && st.activeEditorTabPath == fromPath) {
-                        st.copy(activeEditorTabPath = toPath)
-                    } else st
-                }
-                refreshGitAndTree(proj.id)
-                postMessage("Renamed to '${toPath.substringAfterLast('/')}'.")
-            }.onFailure { postMessage("Rename failed: ${it.message}") }
-        }
-    }
-
-    fun searchInFiles(query: String, caseSensitive: Boolean) {
-        val proj = _uiState.value.activeProject ?: return
-        searchJob?.cancel()
-        if (query.isBlank()) {
-            _uiState.update { it.copy(searchResults = emptyList(), searchInProgress = false) }
-            return
-        }
-        _uiState.update { it.copy(searchInProgress = true) }
-        searchJob = viewModelScope.launch {
-            try {
-                val matches = backend.searchInFiles(proj.id, query, caseSensitive)
-                _uiState.update {
-                    if (it.activeProject?.id == proj.id) it.copy(searchResults = matches, searchInProgress = false)
-                    else it
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _uiState.update { it.copy(searchInProgress = false) }
-                postMessage("Search failed: ${e.message}")
-            }
-        }
-    }
-
-    fun deleteWorkspaceFile(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.performFileAction(proj.id, FileAction.Delete(relativePath))
-                if (_uiState.value.activeProject?.id == proj.id) removeActiveTab(relativePath)
-                else updateEditorTabs(proj.id) { tabs -> tabs.filterNot { it.relativePath == relativePath } }
-                editorWrites.withLock { container.database.clearEditorDraft(proj.id, relativePath) }
-                refreshGitAndTree(proj.id)
-            }.onFailure { postMessage("Delete failed: ${it.message}") }
-        }
-    }
-
-    private suspend fun refreshGitAndTree(projectId: String) {
-        val flat = backend.listFiles(projectId, "", recursive = true)
-        val gs = backend.gitStatus(projectId)
-        val gd = backend.gitDiff(projectId)
-        val gb = runCatching { backend.gitBranches(projectId) }.getOrNull()
-        val gl = runCatching { backend.gitLog(projectId, 25) }.getOrDefault(emptyList())
-        val gc = runCatching { backend.gitListCheckpoints(projectId) }.getOrDefault(emptyList())
-        val stashes = runCatching { backend.gitListStashes(projectId) }.getOrDefault(emptyList())
-        _uiState.update {
-            if (it.activeProject?.id != projectId) it
-            else it.copy(
-                workspaceFilesFlat = flat,
-                gitStatus = gs,
-                gitDiff = gd,
-                gitBranches = gb,
-                gitCommits = gl,
-                gitCheckpoints = gc,
-                gitStashes = stashes
-            )
-        }
-    }
-
-    fun createGitCheckpoint() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                val cp = backend.gitCreateCheckpoint(proj.id, "manual")
-                refreshGitAndTree(proj.id)
-                postMessage(if (cp != null) "Saved Git checkpoint '${cp.label}'." else "Repository has no Git history yet.")
-            }.onFailure { postMessage("Checkpoint failed: ${it.message}") }
-        }
-    }
-
-    fun recoverGitCheckpoint(refName: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                val branch = backend.gitCreateRecoveryBranch(proj.id, refName)
-                refreshGitAndTree(proj.id)
-                postMessage("Recovery branch '$branch' is in the Git branch menu. Save or stash your edits before switching.")
-            }.onFailure { postMessage("Could not create recovery branch: ${it.message}") }
-        }
-    }
-
-    fun acceptGitHunk(patch: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitApplyHunk(proj.id, patch, stageOnly = true, reverse = false)
-                refreshGitAndTree(proj.id)
-                postMessage("Staged selected hunk.")
-            }.onFailure { postMessage("Accept hunk failed: ${it.message}") }
-        }
-    }
-
-    fun discardGitHunk(patch: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitApplyHunk(proj.id, patch, stageOnly = false, reverse = true)
-                refreshGitAndTree(proj.id)
-                postMessage("Discarded selected hunk.")
-            }.onFailure { postMessage("Discard hunk failed: ${it.message}") }
-        }
-    }
-
-    fun stashSaveGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitStashSave(proj.id, "Narutama stash")
-                refreshGitAndTree(proj.id)
-                postMessage("Changes stashed.")
-            }.onFailure { postMessage("Git stash failed: ${it.message}") }
-        }
-    }
-
-    fun stashPopGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitStashPop(proj.id)
-                refreshGitAndTree(proj.id)
-                postMessage("Restored latest stash.")
-            }.onFailure { postMessage("Git stash pop failed: ${it.message}") }
-        }
-    }
-
-    fun unshallowGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitUnshallow(proj.id)
-                refreshGitAndTree(proj.id)
-                postMessage("Fetched full Git history (unshallowed).")
-            }.onFailure { postMessage("Unshallow failed: ${it.message}") }
-        }
-    }
-
-    fun resolveGitConflict(relativePath: String, keepOurs: Boolean) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitResolveConflict(proj.id, relativePath, keepOurs)
-                reloadTabFromDisk(relativePath)
-                refreshGitAndTree(proj.id)
-                postMessage("Resolved ${relativePath.substringAfterLast('/')} (${if (keepOurs) "ours" else "theirs"}).")
-            }.onFailure { postMessage("Conflict resolve failed: ${it.message}") }
-        }
-    }
-
-    fun ensureEd25519SshKey() {
-        viewModelScope.launch {
-            runCatching {
-                val pubKey = container.standaloneBackend.generateEd25519SshKey()
-                _uiState.update { it.copy(sshPublicKey = pubKey) }
-                postMessage("Ed25519 SSH key ready. Copy it to GitHub/GitLab SSH keys.")
-            }.onFailure { postMessage("SSH key generation failed: ${it.message}") }
-        }
-    }
-
-    fun refreshGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch { refreshGitAndTree(proj.id) }
-    }
-
-    fun stageGitFile(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                val gs = backend.gitStageFile(proj.id, relativePath)
-                val gd = backend.gitDiff(proj.id)
-                _uiState.update { if (it.activeProject?.id == proj.id) it.copy(gitStatus = gs, gitDiff = gd) else it }
-            }.onFailure { postMessage("Stage failed: ${it.message}") }
-        }
-    }
-
-    fun unstageGitFile(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                val gs = backend.gitUnstageFile(proj.id, relativePath)
-                val gd = backend.gitDiff(proj.id)
-                _uiState.update { if (it.activeProject?.id == proj.id) it.copy(gitStatus = gs, gitDiff = gd) else it }
-            }.onFailure { postMessage("Unstage failed: ${it.message}") }
-        }
-    }
-
-    fun discardGitFile(relativePath: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitDiscardFile(proj.id, relativePath)
-                reloadTabFromDisk(relativePath)
-                refreshGitAndTree(proj.id)
-                postMessage("Discarded changes in ${relativePath.substringAfterLast('/')}.")
-            }.onFailure { postMessage("Discard failed: ${it.message}") }
-        }
-    }
-
-    fun checkoutGitBranch(branch: String, create: Boolean) {
-        val message = if (create) "Created and switched to '$branch'." else "Switched to branch '$branch'."
-        switchGitBranch(message) { projectId -> backend.gitCheckoutBranch(projectId, branch, create) }
-    }
-
-    fun checkoutGitRemoteBranch(branch: GitRemoteBranch) {
-        switchGitBranch("Switched to '${branch.name}', tracking '${branch.displayName}'.") { projectId ->
-            backend.gitCheckoutRemoteBranch(projectId, branch)
-        }
-    }
-
-    private fun switchGitBranch(message: String, checkout: suspend (String) -> GitStatus) {
-        val proj = _uiState.value.activeProject ?: return
-        if (branchCheckout?.isActive == true) return
-        branchCheckout = viewModelScope.launch {
-            try {
-                editorWrites.withLock { checkout(proj.id) }
-                refreshGitAndTree(proj.id)
-                refreshEditorTabsAfterCheckout(proj.id)
-                postMessage(message)
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (failure: Exception) {
-                postMessage("Branch switch failed: ${failure.message}")
-            }
-        }
-    }
-
-    private suspend fun refreshEditorTabsAfterCheckout(projectId: String) = editorWrites.withLock {
-        val state = _uiState.value
-        if (state.activeProject?.id != projectId) return@withLock
-        val paths = state.workspaceFilesFlat.asSequence()
-            .filterNot { it.isDirectory }.map { it.relativePath }.toSet()
-        for (tab in state.openEditorTabs) {
-            if (_uiState.value.activeProject?.id != projectId) return@withLock
-            val path = tab.relativePath
-            if (path !in paths) {
-                val current = _uiState.value.openEditorTabs.firstOrNull { it.relativePath == path }
-                if (current?.isDirty == false) removeActiveTab(path)
-                continue
-            }
-            val snapshot = try {
-                backend.readFile(projectId, path)
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: Exception) {
-                continue
-            }
-            updateEditorTabs(projectId) { tabs ->
-                tabs.map { current ->
-                    when {
-                        current.relativePath != path -> current
-                        current.isDirty -> current.copy(
-                            conflictExternalRevision = snapshot.revision.takeIf { it != current.baseRevision }
-                        )
-                        else -> current.copy(
-                            content = snapshot.content,
-                            baseRevision = snapshot.revision,
-                            isReadOnly = snapshot.isBinary || snapshot.isReadOnlyLargeFile,
-                            conflictExternalRevision = null
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    fun loadGitRemoteBranches() {
-        val proj = _uiState.value.activeProject ?: return
-        if (_uiState.value.gitRemoteBranchesLoading) return
-        val request = ++remoteBranchRequest
-        _uiState.update { it.copy(gitRemoteBranchesLoading = true) }
-        viewModelScope.launch {
-            val result = try {
-                backend.gitRemoteBranches(proj.id)
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (failure: Exception) {
-                GitRemoteBranchesInfo(emptyList(), listOf(SecretRedactor.redact(failure.message ?: "Could not load remote branches.")))
-            }
-            _uiState.update {
-                if (remoteBranchRequest == request && it.activeProject?.id == proj.id) {
-                    it.copy(gitRemoteBranches = result, gitRemoteBranchesLoading = false)
-                } else it
-            }
-        }
-    }
-
-    fun pullGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitPull(proj.id)
-                refreshGitAndTree(proj.id)
-                postMessage("Git pull completed.")
-            }.onFailure { postMessage("Git pull failed: ${it.message}") }
-        }
-    }
-
-    fun pushGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            runCatching {
-                backend.gitPush(proj.id)
-                refreshGitAndTree(proj.id)
-                postMessage("Git push completed.")
-            }.onFailure { postMessage("Git push failed: ${it.message}") }
-        }
-    }
-
-    fun stageAllGit() {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            try {
-                val gs = backend.gitStageAll(proj.id)
-                val gd = backend.gitDiff(proj.id)
-                _uiState.update { if (it.activeProject?.id == proj.id) it.copy(gitStatus = gs, gitDiff = gd) else it }
-                postMessage("Staged ${gs.changes.count { it.staged }} files.")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage("Stage failed: ${e.message}")
-            }
-        }
-    }
-
-    fun commitGit(message: String) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            try {
-                val gs = backend.gitCommit(proj.id, message)
-                _uiState.update { if (it.activeProject?.id == proj.id) it.copy(gitStatus = gs) else it }
-                val hash = gs.commitHash?.take(12)
-                postMessage(if (hash == null) "Commit completed on ${gs.branch}." else "Committed $hash on ${gs.branch}.")
-                runCatching { refreshGitAndTree(proj.id) }.onFailure { if (it is CancellationException) throw it }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage("Commit failed: ${e.message}")
-            }
-        }
-    }
+    fun createGitCheckpoint() = gitController.createGitCheckpoint()
+    fun recoverGitCheckpoint(refName: String) = gitController.recoverGitCheckpoint(refName)
+    fun acceptGitHunk(patch: String) = gitController.acceptGitHunk(patch)
+    fun discardGitHunk(patch: String) = gitController.discardGitHunk(patch)
+    fun stashSaveGit() = gitController.stashSaveGit()
+    fun stashPopGit() = gitController.stashPopGit()
+    fun unshallowGit() = gitController.unshallowGit()
+    fun resolveGitConflict(relativePath: String, keepOurs: Boolean) = gitController.resolveGitConflict(relativePath, keepOurs)
+    fun ensureEd25519SshKey() = gitController.ensureEd25519SshKey()
+    fun refreshGit() = gitController.refreshGit()
+    fun stageGitFile(relativePath: String) = gitController.stageGitFile(relativePath)
+    fun unstageGitFile(relativePath: String) = gitController.unstageGitFile(relativePath)
+    fun discardGitFile(relativePath: String) = gitController.discardGitFile(relativePath)
+    fun checkoutGitBranch(branch: String, create: Boolean) = gitController.checkoutGitBranch(branch, create)
+    fun checkoutGitRemoteBranch(branch: GitRemoteBranch) = gitController.checkoutGitRemoteBranch(branch)
+    fun loadGitRemoteBranches() = gitController.loadGitRemoteBranches()
+    fun pullGit() = gitController.pullGit()
+    fun pushGit() = gitController.pushGit()
+    fun stageAllGit() = gitController.stageAllGit()
+    fun commitGit(message: String) = gitController.commitGit(message)
 
     fun createTemplateProject(name: String, pkg: String, tpl: ProjectTemplate) {
         viewModelScope.launch {
@@ -1315,7 +744,7 @@ class DevKitMainViewModel(
                 val next = st.activeProject?.takeUnless { it.id == project.id } ?: projects.firstOrNull()
                 st.withWorkspace(next).copy(projects = projects)
             }
-            inactiveProjectEditors.remove(project.id)
+            editorController.removeProjectEditor(project.id)
             _uiState.value.activeProject?.let { loadWorkspaceForProject(it, openMainFile = true) }
             postMessage("Removed '${project.displayName}'.")
         }
@@ -1371,18 +800,7 @@ class DevKitMainViewModel(
         }
         viewModelScope.launch {
             try {
-                editorWrites.withLock {
-                    for (tab in projectTabs(proj.id).filter { it.isDirty }) {
-                        if (!writeEditorTab(proj.id, tab)) {
-                            postMessage("Resolve the edit conflict in ${tab.relativePath} before building.")
-                            return@launch
-                        }
-                    }
-                    if (projectTabs(proj.id).any { it.isDirty }) {
-                        postMessage("Files changed while saving. Run the build again.")
-                        return@launch
-                    }
-                }
+                if (!editorController.flushDirtyTabsForBuild(proj.id)) return@launch
                 val model = loadBuildModel(proj)
                 val target = model?.let { resolveRunTarget(proj.id, it) }
                 if (task != BuildTask.SYNC_PROJECT && model != null) {
@@ -1672,6 +1090,111 @@ class DevKitMainViewModel(
         _debugApkInstall.value?.stagedFile?.delete()
         _debugApkInstall.value = null
         if (message != null) postMessage(message)
+        refreshCompanionPacksAndAgents()
+    }
+
+    fun refreshCompanionPacksAndAgents() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val packs = CompanionToolingPackVerifier.discoverVerifiedPacks(
+                    appContext,
+                    container.companionPackKeyVault.readTrustedCertSha256Set()
+                )
+                container.currentRuntimeConfig()?.let { cfg ->
+                    CompanionAgentLinker.syncLinks(cfg.toolchainRoot, cfg.nativeDir, packs)
+                }
+                val refreshedAgents = if (container.standaloneBackend.isInitialized()) {
+                    backend.listAgents()
+                } else {
+                    _uiState.value.agents
+                }
+                _uiState.update { state ->
+                    val cleanedStates = state.agentPackInstallStates.filterKeys { id ->
+                        refreshedAgents.none { it.agentId == id && it.installerState == InstallerState.READY } ||
+                            state.agentPackInstallStates[id]?.isWorking == true
+                    }
+                    state.copy(
+                        companionPacks = packs,
+                        agents = refreshedAgents,
+                        agentPackInstallStates = cleanedStates
+                    )
+                }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun downloadAndInstallAgentPack(agentId: AgentId) {
+        if (agentPackJobs[agentId]?.isActive == true) return
+        val job = viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(
+                    agentPackInstallStates = state.agentPackInstallStates + (
+                        agentId to AgentPackInstallState(agentId, "Preparing runtime", null, null, null, true)
+                    )
+                )
+            }
+            try {
+                container.prepareRuntime()
+                val cfg = container.currentRuntimeConfig()
+                    ?: error("Standalone runtime is not ready yet.")
+                val result = container.agentPackBuilder.downloadAndBuildApk(agentId, cfg) { progress ->
+                    _uiState.update { state ->
+                        state.copy(agentPackInstallStates = state.agentPackInstallStates + (agentId to progress))
+                    }
+                }
+                val contentUri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    result.signedApkFile
+                )
+                val installIntent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+                    data = contentUri
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    putExtra(Intent.EXTRA_RETURN_RESULT, true)
+                }
+                _uiState.update { state ->
+                    state.copy(agentPackInstallStates = state.agentPackInstallStates - agentId)
+                }
+                _debugApkInstall.value = DebugApkInstall(installIntent, result.packageName, result.signedApkFile)
+            } catch (cancelled: CancellationException) {
+                _uiState.update { state ->
+                    state.copy(agentPackInstallStates = state.agentPackInstallStates - agentId)
+                }
+                throw cancelled
+            } catch (e: Exception) {
+                _uiState.update { state ->
+                    state.copy(
+                        agentPackInstallStates = state.agentPackInstallStates + (
+                            agentId to AgentPackInstallState(
+                                agentId = agentId,
+                                phaseLabel = "Failed",
+                                error = e.message ?: "Could not build companion APK.",
+                                isWorking = false
+                            )
+                        )
+                    )
+                }
+            } finally {
+                agentPackJobs.remove(agentId)
+            }
+        }
+        agentPackJobs[agentId] = job
+    }
+
+    fun cancelAgentPackDownload(agentId: AgentId) {
+        agentPackJobs.remove(agentId)?.cancel()
+        _uiState.update { state ->
+            state.copy(agentPackInstallStates = state.agentPackInstallStates - agentId)
+        }
+    }
+
+    fun uninstallAgentPack(agentId: AgentId) {
+        val packageName = AgentPackCatalog.packageNameFor(agentId) ?: return
+        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        _platformIntents.tryEmit(intent)
     }
 
     fun cancelBuildJob(jobId: JobId) {
@@ -1682,38 +1205,8 @@ class DevKitMainViewModel(
         }
     }
 
-    fun sendRedactedDiagnosticToAi(job: JobId, session: TerminalId, prompt: String) {
-        viewModelScope.launch {
-            diagnosticWrites.withLock {
-                val state = _uiState.value
-                val project = state.activeProject ?: return@withLock
-                val approvedSession = state.terminalSessions.any {
-                    it.id == session && it.projectId == project.id && it.agentId != AgentId.SHELL
-                }
-                if (!approvedSession || state.activeTerminalId != session || session.value !in activeConnections.keys ||
-                    state.activeJob?.id != job || state.activeJob.projectId != project.id
-                ) {
-                    postMessage("Open the approved AI session in this workspace and try again.")
-                    return@withLock
-                }
-                if (state.aiFixIterationsUsed >= state.preferences.maxAiAutoFixIterations) {
-                    postMessage("Diagnostic limit reached for this workspace.")
-                    return@withLock
-                }
-                try {
-                    backend.stageBuildDiagnostic(session, job, prompt)
-                    _uiState.update {
-                        if (it.activeProject?.id == project.id) it.copy(aiFixIterationsUsed = it.aiFixIterationsUsed + 1) else it
-                    }
-                    postMessage("Diagnostic inserted. Review it in the AI terminal and press Enter to send.")
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    postMessage(e.message ?: "Could not insert the build diagnostic.")
-                }
-            }
-        }
-    }
+    fun sendRedactedDiagnosticToAi(job: JobId, session: TerminalId, prompt: String) =
+        terminalController.sendRedactedDiagnosticToAi(job, session, prompt)
 
     fun installArtifactApk(artifact: Artifact) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1755,174 +1248,17 @@ class DevKitMainViewModel(
         }
     }
 
-    fun startTerminalForAgent(agentId: AgentId) {
-        val proj = _uiState.value.activeProject
-        if (agentId != AgentId.OPENAI_COMPATIBLE) {
-            if (proj != null) launchTerminal(proj, agentId)
-            return
-        }
-        if (proj == null || proj.trustState != TrustState.TRUSTED_EXECUTION) {
-            postMessage("Open a trusted project to start the OpenAI-compatible Agent.")
-            return
-        }
-        viewModelScope.launch {
-            val config = withContext(Dispatchers.IO) { container.openAiAgentSettings.read() }
-            if (_uiState.value.activeProject?.id != proj.id) return@launch
-            if (config == null) {
-                _uiState.update { it.copy(openAiAgentSetup = OpenAiAgentSetup(launchProjectId = proj.id)) }
-            } else {
-                launchTerminal(proj, agentId, config)
-            }
-        }
-    }
-
-    fun configureOpenAiAgent() {
-        viewModelScope.launch {
-            val config = withContext(Dispatchers.IO) { container.openAiAgentSettings.read() }
-            _uiState.update {
-                it.copy(openAiAgentSetup = OpenAiAgentSetup(
-                    baseUrl = config?.baseUrl.orEmpty(), model = config?.model.orEmpty(),
-                    hasSavedKey = !config?.apiKey.isNullOrEmpty()
-                ))
-            }
-        }
-    }
-
-    fun dismissOpenAiAgentSetup() {
-        _uiState.update { it.copy(openAiAgentSetup = null) }
-    }
-
-    fun saveOpenAiAgentSetup(baseUrl: String, model: String, apiKey: String) {
-        val setup = _uiState.value.openAiAgentSetup?.takeUnless { it.saving } ?: return
-        _uiState.update { it.copy(openAiAgentSetup = setup.copy(saving = true, error = null)) }
-        viewModelScope.launch {
-            val config = try {
-                withContext(Dispatchers.IO) { container.openAiAgentSettings.save(baseUrl, model, apiKey) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (invalid: IllegalArgumentException) {
-                _uiState.update { it.copy(openAiAgentSetup = setup.copy(error = invalid.message)) }
-                return@launch
-            } catch (_: Exception) {
-                _uiState.update { it.copy(openAiAgentSetup = setup.copy(error = "Couldn't save the agent settings.")) }
-                return@launch
-            }
-            dismissOpenAiAgentSetup()
-            val project = _uiState.value.activeProject
-            if (project != null && project.id == setup.launchProjectId) {
-                launchTerminal(project, AgentId.OPENAI_COMPATIBLE, config)
-            }
-        }
-    }
-
-    private fun launchTerminal(proj: Project, agentId: AgentId, openAiConfig: OpenAiAgentConfig? = null) {
-        viewModelScope.launch {
-            runCatching {
-                val id = backend.startTerminal(
-                    TerminalRequest(projectId = proj.id, agentId = agentId, openAiConfig = openAiConfig)
-                )
-                val sessions = backend.listTerminalSessions(proj.id)
-                _uiState.update {
-                    if (it.activeProject?.id == proj.id) it.copy(terminalSessions = sessions) else it
-                }
-                if (_uiState.value.activeProject?.id == proj.id) selectTerminalSession(id)
-            }.onFailure {
-                if (it is CancellationException) throw it
-                postMessage(it.message ?: "Failed to spawn PTY session.")
-            }
-        }
-    }
-
-    fun selectTerminalSession(id: TerminalId) {
-        val project = _uiState.value.activeProject ?: return
-        if (_uiState.value.terminalSessions.none { it.id == id && it.projectId == project.id }) return
-        val lines = terminalBuffers[id.value]?.snapshotAnnotatedLines().orEmpty()
-        _uiState.update {
-            it.copy(
-                activeTerminalId = id,
-                terminalRenderedLines = lines,
-                terminalPlainTranscript = lines.joinToString("\n") { line -> line.text }
-            )
-        }
-        viewModelScope.launch {
-            try {
-                terminalAttaches.withLock {
-                    if (activeConnections.containsKey(id.value)) return@withLock
-                    val session = _uiState.value.terminalSessions.firstOrNull { it.id == id && it.projectId == project.id }
-                    if (session == null || session.state == TerminalSessionState.EXITED) return@withLock
-                    val connection = backend.attachTerminal(id)
-                    val buffer = VtAnsiTerminalBuffer(session.cols, session.rows, _uiState.value.preferences.terminalScrollbackLines)
-                    terminalBuffers[id.value] = buffer
-                    activeConnections[id.value] = connection
-                    viewModelScope.launch {
-                        connection.outputBytes.collect { chunk ->
-                            val replies = buffer.feedBytes(chunk)
-                            if (replies.isNotEmpty()) connection.sendInput(replies)
-                            if (_uiState.value.activeTerminalId == id && _uiState.value.activeProject?.id == project.id) {
-                                val snapshot = buffer.snapshotAnnotatedLines()
-                                _uiState.update {
-                                    it.copy(terminalRenderedLines = snapshot, terminalPlainTranscript = snapshot.joinToString("\n") { line -> line.text })
-                                }
-                            }
-                            if (_uiState.value.activeProject?.id == project.id) {
-                                ptyRefreshJob?.cancel()
-                                ptyRefreshJob = viewModelScope.launch {
-                                    delay(900)
-                                    if (_uiState.value.activeProject?.id == project.id) {
-                                        runCatching { refreshGitAndTree(project.id) }
-                                            .onFailure { if (it is CancellationException) throw it }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                postMessage(e.message ?: "Could not attach to the terminal.")
-            }
-        }
-    }
-
-    fun sendTerminalBytes(bytes: ByteArray) {
-        val activeId = _uiState.value.activeTerminalId ?: return
-        val conn = activeConnections[activeId.value] ?: return
-        val payload = terminalBuffers[activeId.value]?.translateOutboundBytes(bytes) ?: bytes
-        viewModelScope.launch {
-            conn.sendInput(payload)
-        }
-    }
-
-    fun resizeActiveTerminal(cols: Int, rows: Int) {
-        val activeId = _uiState.value.activeTerminalId ?: return
-        val buf = terminalBuffers[activeId.value] ?: return
-        if (buf.cols == cols && buf.rows == rows) return
-        buf.resize(cols, rows)
-        viewModelScope.launch {
-            activeConnections[activeId.value]?.resize(cols, rows)
-            val proj = _uiState.value.activeProject
-            if (proj != null) {
-                _uiState.update {
-                    it.copy(
-                        terminalSessions = backend.listTerminalSessions(proj.id),
-                        terminalRenderedLines = buf.snapshotAnnotatedLines()
-                    )
-                }
-            }
-        }
-    }
-
-    fun stopTerminalSession(id: TerminalId) {
-        val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
-            backend.stopTerminal(id)
-            activeConnections.remove(id.value)?.close()
-            _uiState.update {
-                it.copy(terminalSessions = backend.listTerminalSessions(proj.id))
-            }
-        }
-    }
+    fun startTerminalForAgent(agentId: AgentId) = terminalController.startTerminalForAgent(agentId)
+    fun dismissPendingAgentDownload() = terminalController.dismissPendingAgentDownload()
+    fun confirmPendingAgentDownload() = terminalController.confirmPendingAgentDownload()
+    fun configureOpenAiAgent() = terminalController.configureOpenAiAgent()
+    fun dismissOpenAiAgentSetup() = terminalController.dismissOpenAiAgentSetup()
+    fun saveOpenAiAgentSetup(baseUrl: String, model: String, apiKey: String) =
+        terminalController.saveOpenAiAgentSetup(baseUrl, model, apiKey)
+    fun selectTerminalSession(id: TerminalId) = terminalController.selectTerminalSession(id)
+    fun sendTerminalBytes(bytes: ByteArray) = terminalController.sendTerminalBytes(bytes)
+    fun resizeActiveTerminal(cols: Int, rows: Int) = terminalController.resizeActiveTerminal(cols, rows)
+    fun stopTerminalSession(id: TerminalId) = terminalController.stopTerminalSession(id)
 
     fun runDoctor() {
         viewModelScope.launch {
@@ -1984,17 +1320,7 @@ class DevKitMainViewModel(
         }
     }
 
-    fun refreshOpenTabSymbols() {
-        val tabs = _uiState.value.openEditorTabs
-        if (tabs.isEmpty()) return
-        viewModelScope.launch(Dispatchers.Default) {
-            val map = tabs.associate { it.relativePath to it.content }
-            val symbols = projectSymbolIndex.indexInMemory(map).map { sym ->
-                "${sym.kind.badge} ${sym.name}" to BuildLogLocation(sym.relativePath, sym.line, 1)
-            }
-            _uiState.update { it.copy(projectSymbols = symbols) }
-        }
-    }
+    fun refreshOpenTabSymbols() = editorController.refreshOpenTabSymbols()
 
     fun openDeveloperOptions() {
         runCatching {
@@ -2010,7 +1336,7 @@ class DevKitMainViewModel(
         localMcpServer.stop()
         thermalListener?.let { telemetryReader.unregisterThermalListener(it) }
         container.wirelessAdbManager.stopDiscovery()
-        activeConnections.values.forEach { runCatching { it.close() } }
+        terminalController.closeAll()
     }
 
     companion object {

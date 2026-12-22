@@ -1,22 +1,10 @@
 plugins {
-    alias(libs.plugins.android.library)
+    id("narutama.android.library")
     alias(libs.plugins.kotlin.serialization)
 }
 
 android {
     namespace = "id.narutama.devkit.core.database"
-    compileSdk = 36
-    defaultConfig {
-        minSdk = 31
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
-
-kotlin {
-    jvmToolchain(17)
 }
 
 dependencies {

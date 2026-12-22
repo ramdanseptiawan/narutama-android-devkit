@@ -4,12 +4,12 @@
 
 **AI-Powered Android Development, Directly on Android**
 
-*Pure Kotlin In-Process ARM64 Runtime · No Root · 16 KB ELF Page-Aligned · Offline-First*
+*Developer Preview · On-device Android builds · ARM64 · No root*
 
 [![CodeFactor](https://www.codefactor.io/repository/github/ramdanseptiawan/narutama-android-devkit/badge)](https://www.codefactor.io/repository/github/ramdanseptiawan/narutama-android-devkit)
 [![Code Quality](https://github.com/ramdanseptiawan/narutama-android-devkit/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/ramdanseptiawan/narutama-android-devkit/actions/workflows/checks.yml?query=branch%3Amain)
-![Platform](https://img.shields.io/badge/Android-12--16%20(API%2031--36)-3DDC84?logo=android&logoColor=white)
-![ABI](https://img.shields.io/badge/ABI-arm64--v8a%20%7C%2016%20KB%20ELF-0EA5E9)
+![Platform](https://img.shields.io/badge/minSdk-31%20%7C%20targetSdk%2036-3DDC84?logo=android&logoColor=white)
+![ABI](https://img.shields.io/badge/ABI-arm64--v8a-0EA5E9)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.3.20%20%7C%20Compose-7F52FF?logo=kotlin&logoColor=white)
 ![Gradle](https://img.shields.io/badge/Toolchain-JDK%2017%20%7C%20Gradle%209.1%20%7C%20AGP%209.0.1-02303A?logo=gradle&logoColor=white)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
@@ -22,25 +22,27 @@
 
 ## Overview
 
-**Narutama Android DevKit** is a Developer Preview of an adaptive Kotlin and Jetpack Compose mobile IDE that enables developers to create, clone, edit, compile, inspect Git diffs, deploy, and collaborate with real multi-provider AI coding CLIs—directly on **unrooted ARM64 Android devices** across phones, foldables, tablets, and Samsung DeX.
+**Narutama Android DevKit** is a Developer Preview of a mobile IDE for creating, editing, building, and installing Android apps on **unrooted ARM64 Android devices**. It includes Kotlin/Compose and Java/XML templates, a terminal, and Git tools. The interface adapts to phone and larger layouts.
 
-Unlike bridge-based mobile coding tools that depend on external companion apps or loopback HTTP/WebSocket daemons, Narutama ships a **pure Kotlin in-process standalone runtime** (`StandaloneRuntimeBackend`) backed by a 16 KB-aligned JNI POSIX PTY bridge (`libnarutama_pty.so`), an offline-first ARM64 Gradle build engine, and W^X-compliant native launchers for OpenJDK HotSpot and glibc-linked AI CLIs (`agy`, `claude`, `codex`, `opencode`, in-process `api-agent`, and POSIX `bash`).
+[Watch the on-device demo](docs/assets/narutama-live-demo.gif) · [Report a problem](https://github.com/ramdanseptiawan/narutama-android-devkit/issues)
+
+The standalone runtime runs in-process and uses a JNI PTY and an ARM64 Gradle toolchain. The OpenAI-compatible API agent is implemented in the app. Provider-native CLIs (`codex`, `claude`, `agy`) can be installed on-device as optional companion packs from the **Agents** tab (downloaded directly from upstream) or pre-bundled into a local payload.
 
 ---
 
 ## Download & System Requirements
 
-Pre-built ARM64 standalone APKs, runtime payloads, and checksums are published under **[GitHub Releases](https://github.com/ramdanseptiawan/narutama-android-devkit/releases)**.
+The source code is available. The installable preview APK is being prepared. The existing `runtime-payload-v1` ZIP includes native Antigravity, Claude Code, and Codex binaries and is pending redistribution review. Developers who want to try the project today can [build a debug APK with a local payload](#building-the-standalone-apk).
 
-> **Current Release Status:** Only the pinned base runtime payload ([`runtime-payload-v1`](https://github.com/ramdanseptiawan/narutama-android-devkit/releases/tag/runtime-payload-v1) — `narutama-arm64-payload-v1.zip`, ~1.03 GB) is currently published on GitHub Releases. A release-signed standalone APK is pending final signing and [redistribution review](docs/licenses/release-evidence.md); in the meantime, build the APK locally using the [instructions below](#building-the-standalone-apk).
+The Java/XML and Compose templates built and opened successfully in device tests on a Galaxy S23 Ultra (4 KiB pages) and an Android 15 ARM64 emulator (16 KiB pages), using a separately seeded payload. See the [compatibility matrix](docs/compatibility/support-matrix.md) for the scope of those tests.
 
 | Requirement | Minimum | Recommended / Reference Hardware |
 |---|---|---|
 | **Architecture** | `arm64-v8a` (64-bit ARM) | ARMv8.1+ with LSE atomics (`HWCAP_ATOMICS`, required for `agy`) |
 | **Android OS** | Android 12 (API 31) · No Root | Android 14–16 (API 34–36, 16 KB page-size ready) |
-| **Memory (RAM)** | 6 GB RAM (enable `1 GiB / 1 worker` budget in Settings) | 8–12 GB+ RAM (e.g., **Samsung Galaxy S23 Ultra** Phone & Samsung DeX) |
+| **Memory (RAM)** | 6 GB target (try the `1 GiB / 1 worker` budget) | 8 GB or more for preview testing |
 | **Free Storage** | 4 GB free internal storage | 6 GB+ free (standalone JDK 17, SDK 36, Gradle & local Maven cache) |
-| **Network** | Fully offline after first cache warm for bundled templates | Internet required only for BYOA/BYOK cloud LLMs, Git remotes, or new dependencies |
+| **Network** | Strict Offline builds require a cached toolchain and dependencies | Internet for initial setup, missing artifacts, remote Git, and cloud AI providers |
 
 > **Verify download integrity before using:**
 > ```sh
@@ -55,25 +57,26 @@ Pre-built ARM64 standalone APKs, runtime payloads, and checksums are published u
 
 ## Interface Preview
 
-### Tablet & Samsung DeX Multi-Pane Workbench (`>= 720.dp`)
-![Tablet and Samsung DeX Multi-Pane IDE](design/previews/04-tablet-dex-ide.png)
+### On-Device Screenshots (Samsung Galaxy S23 Ultra · `v0.1.0-preview.1`)
 
-### Adaptive Phone Studio (`< 720.dp`)
-![Adaptive Mobile IDE on Phone](design/previews/03-mobile-ide-phone.png)
+**Mobile IDE Studio — Code Editor, Project Explorer, JNI PTY Terminal & Build Console**
+![Narutama Mobile IDE Studio on Samsung Galaxy S23 Ultra](docs/assets/screenshots/s23-ultra-ide-studio.png)
+
+**Projects Hub, On-Device AI CLI Packs, Environment & Settings**
+![Narutama Projects Hub, AI CLI Agents, Companion Packs, and Settings on Samsung Galaxy S23 Ultra](docs/assets/screenshots/s23-ultra-hub-agents-settings.png)
 
 <details>
-<summary><strong>View Additional Previews (Design System, Projects Hub & AI Agents)</strong></summary>
+<summary><strong>View Design Mockups (Tablet / Samsung DeX Layout &amp; Design System)</strong></summary>
 
 <br>
 
+> *Note: The images below are early design mockups (`design/previews/`), not live device captures. Labels and version numbers may differ from the current Developer Preview.*
+
+**Tablet & Samsung DeX Multi-Pane Workbench Concept (`>= 720.dp`)**
+![Tablet and Samsung DeX Multi-Pane IDE Mockup](design/previews/04-tablet-dex-ide.png)
+
 **Obsidian Forge Design System**
-![Obsidian Forge Design System](design/previews/01-design-system.png)
-
-**Projects Hub**
-![Projects Hub](design/previews/02-projects-phone.png)
-
-**AI Agents, Toolchain Environment & Settings**
-![Agents, Environment, and Settings](design/previews/05-agents-env-settings.png)
+![Obsidian Forge Design System Mockup](design/previews/01-design-system.png)
 
 </details>
 
@@ -81,7 +84,7 @@ Pre-built ARM64 standalone APKs, runtime payloads, and checksums are published u
 
 ## System Architecture
 
-Narutama operates strictly within Android 12–16 (`targetSdk = 36`) SELinux W^X and process-isolation rules. Executable ARM64 binaries are packaged uncompressed and **16 KB ELF page-aligned** inside `jniLibs/arm64-v8a` so Android's package installer maps them directly into read-only, `execve()`-permitted `nativeLibraryDir`, while pure data payloads (OpenJDK modules, Gradle jars, Android SDK 36, and pre-seeded Maven artifacts) extract atomically into app-private storage.
+Narutama targets Android API 36 with a minimum of API 31. The release packaging procedure stores executable ARM64 libraries uncompressed with **16 KiB ELF and ZIP alignment**. The runtime resolves executables in the installer-managed `nativeLibraryDir` and extracts data such as JDK modules, Gradle jars, SDK files, and seeded Maven artifacts into app-private storage.
 
 ![Narutama Android DevKit System Architecture](docs/assets/architecture-overview.png)
 
@@ -89,7 +92,7 @@ Narutama operates strictly within Android 12–16 (`targetSdk = 36`) SELinux W^X
 
 ```mermaid
 flowchart LR
-    Dev["Developer<br/>(Phone · Foldable · Tablet · DeX)"] --> UI["Jetpack Compose Adaptive UI<br/>(Material 3 · Navigation 3)"]
+    Dev["Developer<br/>(Phone · Foldable · Tablet · DeX)"] --> UI["Jetpack Compose Adaptive UI<br/>(Material 3)"]
     UI --> Backend["StandaloneRuntimeBackend<br/>(In-Process Kotlin · Zero IPC Bridge)"]
 
     subgraph Sandbox["Narutama App Sandbox (Single UID · ARM64 · targetSdk 36 · No Root)"]
@@ -134,7 +137,6 @@ flowchart TB
         FGit[":feature:git"]
         FEnv[":feature:environment"]
         FSet[":feature:settings"]
-        FHome[":feature:home"]
     end
 
     subgraph CoreUI["Core UI & Workbench (:core:*)"]
@@ -233,6 +235,7 @@ sequenceDiagram
 - **Explicit Project Trust Gate**: Cloned repositories and imported folders open in `UNTRUSTED_READ_ONLY` mode—allowing browsing and diff inspection while blocking Gradle execution and AI CLI spawning until explicitly trusted. Modifications to Gradle build scripts trigger re-validation banners.
 - **Hardware-Backed Credential Vault**: Git PATs and BYOK API keys are encrypted via Android Keystore AES-GCM (`KeystorePairingVault`), never written in plaintext to workspace files or SQLite, and automatically scrubbed by `SecretRedactor` prior to any diagnostic export or AI handoff.
 - **Loopback-Restricted Wireless ADB**: Local deployment and target Logcat strictly bind to loopback (`127.0.0.1`) with user-authorized pairing.
+- **Verified On-Device Companion Packs**: Optional AI CLI packs (`id.narutama.devkit.pack.<id>`) are fetched over HTTPS from pinned URLs, verified against SHA-256 and 16 KB ELF alignment, signed locally with a device-unique PKCS12 key encrypted in Android Keystore (`CompanionPackKeyVault`), and validated by `CompanionToolingPackVerifier`.
 
 ---
 
@@ -240,11 +243,12 @@ sequenceDiagram
 
 | Layer | Technology / Pinned Version |
 |---|---|
-| **Host Application** | Kotlin `2.3.20`, Jetpack Compose BOM `2026.03.01`, Material 3 Adaptive, Navigation 3 (`1.0.1`), `minSdk = 31`, `targetSdk = 36` |
-| **Native Bridge** | C/JNI POSIX PTY (`libnarutama_pty.so`), `jvm-launcher.c` (Bionic MTE-off), `agent-launcher.c` (glibc 2.44 + FD 198 live DNS) |
+| **Host Application** | Kotlin `2.3.20`, Jetpack Compose BOM `2026.03.01`, Material 3 Adaptive, `minSdk = 31`, `targetSdk = 36` |
+| **Build System** | Gradle `9.1.0` with `build-logic` convention plugins (`narutama.*`), Configuration Cache enabled |
+| **Native Bridge** | Source-built via CMake/NDK: C/JNI POSIX PTY (`libnarutama_pty.so`), `jvm-launcher.c` → `libnarutama_jvm_launcher.so` (Bionic MTE-off), `agent-launcher.c` → `libnarutama_cli_launcher.so` (glibc 2.44 + FD 198 live DNS) |
 | **Bundled Build Profile** | OpenJDK `17`, Gradle `9.1.0`, Android Gradle Plugin `9.0.1`, Android SDK `36`, ARM64 `aapt2` & `libsqlitejdbc.so` |
 | **AI Providers (BYOA / BYOK)** | `agy` (Google Antigravity), `claude` (Claude Code), `codex` (OpenAI Codex), `opencode`, in-process `api-agent` (OkHttp), POSIX `bash` |
-| **Persistence & Security** | SQLite WAL (10-table metadata store), Jetpack DataStore, Android Keystore AES-GCM, 16 KB ELF Page Alignment (`arm64-v8a`) |
+| **Persistence & Security** | SQLite WAL (10-table versioned schema v2 + indices), Jetpack DataStore, Android Keystore AES-GCM, 16 KB ELF Page Alignment (`arm64-v8a`) |
 
 ---
 
@@ -252,12 +256,13 @@ sequenceDiagram
 
 ```text
 narutama-android-devkit/
-├── app/                         # Adaptive Compose shell, ViewModels, BuildService, Wireless ADB, FileProvider
+├── app/                         # Adaptive Compose shell, domain controllers (Editor/Git/Terminal), BuildService, Wireless ADB
+├── build-logic/                 # Gradle convention plugins (Android/Compose/JVM) & CC-safe embedded payload tasks
 ├── core/
 │   ├── model/                   # Pure Kotlin domain contracts & Job/Terminal state machines
 │   ├── common/                  # SecretRedactor, SafePathValidator, BuildDiagnosticClassifier, GradlePhaseTracker
 │   ├── security/                # Keystore AES-GCM vault, PinnedLoopbackTls, Zip-Slip guard, R&D gate
-│   ├── database/                # SQLite WAL 10-table metadata store & startup job reconciliation
+│   ├── database/                # SQLite WAL 10-table versioned metadata store, migrations & startup job reconciliation
 │   ├── preferences/             # DataStore preferences (themes, resource budgets, zero-telemetry default)
 │   ├── runtime-api/             # RuntimeBackend & duplex TerminalConnection contracts
 │   ├── runtime-termux/          # In-process StandaloneRuntimeBackend, JNI C PTY, OpenAI agent & telemetry
@@ -266,7 +271,6 @@ narutama-android-devkit/
 │   ├── terminal/                # Clean-room VT100/ANSI emulator, accessory bar & OAuth link helper
 │   └── designsystem/            # Obsidian Forge themes, typography, telemetry bar & DeX split pane
 ├── feature/
-│   ├── home/                    # Telemetry dashboard, quick actions & workspaces
 │   ├── projects/                # Templates, HTTPS clone, folder import & execution trust controls
 │   ├── workspace/               # Adaptive Phone tabs / Tablet & Samsung DeX multi-pane studio
 │   ├── environment/             # Toolchain profiles, executable doctor & component provenance
@@ -294,13 +298,13 @@ narutama-android-devkit/
 - **JDK 17**
 - **Android SDK 36** (including `build-tools` for `zipalign` and `apksigner`)
 - **Python 3.12+** (for payload packaging, offline Maven seeding, and alignment verification)
-- **Android NDK** (`clang` — required only when bundling custom native AI CLI loaders)
+- **Android NDK and CMake** for the app's native libraries (`libnarutama_pty.so`, `libnarutama_jvm_launcher.so`, and `libnarutama_cli_launcher.so`). Locally pre-bundling optional native AI CLIs also uses the NDK's `clang`.
 
-### 1. Standard Debug Build (Auto-Downloaded Pinned Payload)
-By default, `:app:assembleDebug` automatically downloads and SHA-256 verifies the pinned ARM64 runtime payload from GitHub Releases if no local payload is configured via `-PnarutamaEmbeddedPayload` or `local.properties`:
+### 1. Debug Build with a Local ARM64 Payload
+Specify the local payload directory (see the packaging section below). If no local payload is configured or discovered, the Gradle build falls back to the pinned `runtime-payload-v1` ZIP, including its native AI CLIs.
 
 ```sh
-./gradlew :app:assembleDebug
+./gradlew :app:assembleDebug -PnarutamaEmbeddedPayload=/path/to/local-payload
 ```
 
 The standalone build installs under application ID `id.narutama.devkit.standalone` with OpenJDK 17, Gradle 9.1.0, AGP 9.0.1, and Android SDK 36.
@@ -325,8 +329,13 @@ To build a custom ARM64 payload from scratch, use `runtime/standalone/package_de
 
 > **Verification Tip:** Use a dedicated Gradle cache containing only public template dependencies, and validate both templates in **Strict Offline** mode on a clean ARM64 installation before distribution.
 
-### 3. Bundling Native AI CLIs (`agy`, `codex`, `claude`)
-To embed verified, version-pinned ARM64 AI CLI binaries prior to assembling the APK:
+### 3. Optional Native AI CLIs (`agy`, `codex`, `claude`)
+
+#### Recommended: In-App Download & Install (On-Device Companion APK)
+To keep the base APK slim (~700–750 MB instead of ~1.94 GiB) and avoid redistributing third-party/proprietary binaries, open the **Agents** tab inside Narutama and tap **Download & Install** on `codex`, `claude`, or `agy`. Narutama downloads the pinned ARM64 binary directly from upstream (plus `glibc 2.44` where required), verifies SHA-256 and 16 KB ELF alignment, packages and signs it locally on-device with an Android Keystore-backed key into a companion APK (`id.narutama.devkit.pack.<id>`), and opens the Android installer so it runs under SELinux W^X without root.
+
+#### Optional Local Pre-Bundling
+To embed verified, version-pinned ARM64 AI CLI binaries prior to assembling a local APK:
 
 ```powershell
 python runtime/standalone/bundle_agent_clis.py `
@@ -341,19 +350,23 @@ python runtime/standalone/bundle_agent_clis.py `
 - Set `$ndkClang` to the Android NDK's `clang` / `clang.exe`.
 - The bundle integrates [Antigravity CLI (`wallentx/antigravity-cli-termux`)](https://github.com/wallentx/antigravity-cli-termux), [Codex CLI (`wallentx/codex-termux`)](https://github.com/wallentx/codex-termux), and the [Claude Code on Android (`ferrumclaudepilgrim/claude-code-android`)](https://github.com/ferrumclaudepilgrim/claude-code-android) glibc loader approach with Anthropic's original ARM64 binary.
 - Antigravity CLI requires an ARM64 CPU with LSE atomics (`HWCAP_ATOMICS`).
-- **Redistribution note:** Bundled AI CLI binaries (`agy`, `claude`, `codex`) are **not** licensed under Apache-2.0. Build these bundles for personal/local use only unless you have verified upstream redistribution rights (see [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md) and [`docs/licenses/release-evidence.md`](docs/licenses/release-evidence.md)).
+- **Redistribution note:** AI CLI binaries (`agy`, `claude`, `codex`) are **not** licensed under Apache-2.0, whether downloaded directly on-device from upstream or pre-bundled locally. Build pre-bundled APKs for personal/local use only unless you have verified upstream redistribution rights (see [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md) and [`docs/licenses/release-evidence.md`](docs/licenses/release-evidence.md)).
+- To prepare a preview payload without provider-native CLI binaries, use [the release procedure](docs/licenses/release-evidence.md#developer-preview-release-procedure).
 
 ### 4. 16 KB ELF Page Alignment & Signing (Android 15/16 Ready)
-Prepare uncompressed native libraries, align to 16 KB page boundaries (`zipalign -P 16`), sign with `apksigner`, and verify before release:
+Build the unsigned release variant using a reviewed payload directory. Prepare uncompressed native libraries, align the APK, and sign with your release key:
 
 ```sh
-python3 runtime/standalone/align_native_apk.py prepare app/build/outputs/apk/debug/app-debug.apk narutama-unsigned.apk
-zipalign -P 16 -f 4 narutama-unsigned.apk narutama-aligned.apk
-apksigner sign --ks <keystore> --out Narutama-Standalone-ARM64.apk narutama-aligned.apk
+./gradlew :app:assembleRelease -PnarutamaEmbeddedPayload=/path/to/reviewed-payload
+build_tools="${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/36.0.0"
+python3 runtime/standalone/align_native_apk.py prepare app/build/outputs/apk/release/app-release-unsigned.apk narutama-unsigned.apk
+"$build_tools/zipalign" -P 16 -f 4 narutama-unsigned.apk narutama-aligned.apk
+"$build_tools/apksigner" sign --ks /path/to/release.jks --ks-key-alias YOUR_ALIAS \
+  --out Narutama-Standalone-ARM64.apk narutama-aligned.apk
 python3 runtime/standalone/align_native_apk.py verify Narutama-Standalone-ARM64.apk
-apksigner verify Narutama-Standalone-ARM64.apk
+"$build_tools/zipalign" -c -P 16 4 Narutama-Standalone-ARM64.apk
 python3 runtime/standalone/release_evidence.py Narutama-Standalone-ARM64.apk \
-  --build-tools "$ANDROID_HOME/build-tools/36.0.0" --output release-evidence
+  --build-tools "$build_tools" --output release-evidence
 ```
 
 Review the [release evidence and redistribution checklist](docs/licenses/release-evidence.md) before distributing an APK.
@@ -362,7 +375,7 @@ Review the [release evidence and redistribution checklist](docs/licenses/release
 
 ## Configuring AI Coding Agents
 
-- **Provider-Native CLIs (BYOA)**:
+- **Provider-native CLIs via in-app companion pack or local bundle (BYOA)**:
   - Google Antigravity: run `agy login --no-browser`
   - OpenAI Codex: run `codex login --device-auth`
   - Anthropic Claude Code: run `claude` and follow the interactive sign-in prompt
@@ -425,4 +438,4 @@ Inspect module-level Android Lint reports at `<module>/build/reports/lint-result
 
 Narutama Android DevKit is licensed under the **[Apache License 2.0](LICENSE)** — Copyright 2026 **Ramdan Septiawan**.
 
-Redistributions and derivative works must retain the copyright notice and the attribution statement in [`NOTICE`](NOTICE). Third-party libraries, bundled fonts, and standalone ARM64 runtime components retain their respective upstream licenses as listed in [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md).
+Redistributions and derivative works must retain the copyright notice and the attribution statement in [`NOTICE`](NOTICE). Third-party libraries, bundled fonts, and standalone ARM64 runtime components retain their respective upstream licenses, and optional AI coding CLIs downloaded on-device or bundled locally remain governed by their respective upstream terms, as listed in [`docs/licenses/third-party-notices.md`](docs/licenses/third-party-notices.md).

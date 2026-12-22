@@ -17,4 +17,6 @@
     <string name="action_cancel">Batal</string>
     <string name="action_save_as_copy">Simpan Salinan</string>
     <string name="action_overwrite_disk">Timpa di Disk</string>
+    <string name="agents_select_project_first">Pilih dulu proyek.</string>
+    <string name="agents_download_in_progress">%1$s sedang diunduh.</string>
 </resources>
