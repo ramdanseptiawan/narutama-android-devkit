@@ -1,6 +1,6 @@
 # V1.0 Standalone Runtime R&D Feasibility Gate Report
 
-> Historical assessment. The current APK packages and starts an embedded runtime for Standalone builds. See the [current build instructions](../../README.md#standalone-apk-for-arm64).
+> Historical assessment. The current APK packages and starts an embedded runtime for Standalone builds. See the [current build instructions](../../README.md#building-the-standalone-apk).
 
 Per `prd.md` §6 (`V1.0 R&D`) and `architecture.md` §19:
 > *"Exit gate: Eksekusi sah pada target SDK modern, lisensi dan distribusi lulus; jika gagal tetap companion."*

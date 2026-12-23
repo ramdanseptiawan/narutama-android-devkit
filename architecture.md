@@ -1,10 +1,12 @@
 # Narutama Android DevKit — Software Architecture (v2.0 Blueprint)
 
+> Architecture versions describe design milestones. The app version is `0.1.0-preview.1`. See the [support matrix](docs/compatibility/support-matrix.md) for verified behavior.
+
 > **Pure Kotlin In-Process ARM64 Runtime, Flicker-Free TUI/Canvas Studio, Localhost Wireless ADB, and Human-in-the-Loop AI Engineering on Unrooted Android.**
 
 | Metadata | Value |
 |---|---|
-| Version | 2.0 (v1.0 Shipped Architecture + v1.1–v2.0 Target Evolution) |
+| Version | 2.0 (v1.0 Implemented Architecture + v1.1–v2.0 Target Evolution) |
 | Date | 2026-12-15 |
 | Status | v1.0 Standalone In-Process Active; v1.1–v2.0 Architecture Specified |
 | Companion | [prd.md](prd.md) |
@@ -20,9 +22,9 @@ Narutama must execute OpenJDK, Gradle, Android SDK native tools (`aapt2`, `aidl`
 3. **Android 15/16 Process & Thermal Governance:** Android's *Phantom Process Killer* (`SIGKILL` when background child processes exceed system thresholds), strict `specialUse` Foreground Service limits, and mobile thermal envelopes require active process supervision and adaptive worker/heap scaling.
 4. **120Hz Mobile & DeX Craftsmanship:** Large source files (10,000+ lines) and high-frequency React-Ink/Ratatui TUI redraws overwhelm naive Compose text primitives unless backed by virtualized Canvas rendering, incremental Tree-sitter AST parsing, and **DEC Mode `2026` Synchronized Output**.
 
-### Architectural Shift from Initial v1.0 Draft to Shipped v1.0 & Target v2.0
+### Architectural Shift from Initial v1.0 Draft to Implemented v1.0 & Target v2.0
 - **Historical Draft (2026-12-11):** Proposed an external Termux Companion app communicating with Narutama over a loopback HTTP/WebSocket bridge (`devkitd`).
-- **Shipped v1.0 Reality:** Proved and shipped a **Pure Kotlin In-Process Standalone Architecture** (`StandaloneRuntimeBackend` + `EmbeddedRuntime` + `libnarutama_pty.so` + `jvm-launcher.c` + `agent-launcher.c` + `offline-maven.gradle`), eliminating external app setup and loopback TLS bridge cold-start overhead.
+- **Architecture v1.0:** The app uses a **Pure Kotlin In-Process Standalone Architecture** (`StandaloneRuntimeBackend` + `EmbeddedRuntime` + `libnarutama_pty.so` + `jvm-launcher.c` + `agent-launcher.c` + `offline-maven.gradle`), eliminating external app setup and loopback TLS bridge cold-start overhead.
 - **v1.1–v2.0 Target Evolution:** Strips residual legacy Python 3.14 payload bloat, adds essential ARM64 CLI userland (`rg`, `fd`, `jq`, `curl`, `ssh`), introduces **Signed Companion Tooling Pack APKs** for W^X-compliant modular CLI updates, upgrades `:core:editor` to virtualized Canvas + Tree-sitter + tiered LSP, upgrades `:core:terminal` to Canvas Cell-Grid + DEC Mode `2026`, integrates **Localhost Wireless ADB (`libadb-android`)** for no-root target-app Logcat & 1-tap APK run, and introduces an **ACP/MCP Workspace Broker** with multi-hunk Git checkpoints.
 
 ---
@@ -46,7 +48,7 @@ Historical ADRs (`001`–`013`) are preserved for architectural lineage per ADR 
 | **011** | **Accepted** | Signed GitHub Release / direct distribution first | Allows full bundled ARM64 SDK/JDK toolchain while Play Store policy & modular pack compliance are audited independently. |
 | **012** | **Accepted** | Explicit trust model; honest same-UID disclosure | Cloned/imported repos open `UNTRUSTED_READ_ONLY`; UI discloses that in-UID CLI processes share runtime workspace access. |
 | **013** | **Accepted** | Separate DevKit APK SDK and user project SDK | DevKit targets API 36; user projects can target any configured SDK platform cached in the toolchain. |
-| **014** | **Accepted (Shipped v1.0)** | Pure Kotlin In-Process Standalone Runtime + JNI POSIX PTY | Packages 16 KB-aligned ARM64 binaries (`libnarutama_*.so`) in `jniLibs/arm64-v8a`, symlinked via `native.tsv`, orchestrated directly by `StandaloneRuntimeBackend` and `libnarutama_pty.so`. Eliminates bridge cold-start and IPC serialization. |
+| **014** | **Accepted (Implemented v1.0)** | Pure Kotlin In-Process Standalone Runtime + JNI POSIX PTY | Packages 16 KB-aligned ARM64 binaries (`libnarutama_*.so`) in `jniLibs/arm64-v8a`, symlinked via `native.tsv`, orchestrated directly by `StandaloneRuntimeBackend` and `libnarutama_pty.so`. Eliminates bridge cold-start and IPC serialization. |
 | **015** | **Accepted (v1.1)** | Strip Legacy CPython 3.14 & Bundle Core ARM64 CLI Userland | Removes dead `libnarutama_python.so` + `devkitd.py` (-35+ MiB) and bundles 16 KB-aligned `rg` (ripgrep), `fd`, `jq`, `patch`, `diff`, `curl`, and `openssh` required by modern AI CLI tool loops, plus `java -jar` support in `jvm-launcher.c`. |
 | **016** | **Accepted (v1.2)** | Virtualized Canvas Code Editor (`sora-editor` + `android-tree-sitter`) & Tiered Intelligence | Replaces full-string Compose `BasicTextField` + regex highlighter with a virtualized Canvas buffer and incremental Tree-sitter ASTs for 120fps editing on 10k+ line files, paired with an auto-suspending out-of-process LSP on 8+ GB RAM devices. |
 | **017** | **Accepted (v1.1/v1.2)** | Canvas Cell-Grid Terminal with DEC Mode `2026` Synchronized Output | Buffers TUI frames atomically between `CSI ? 2026 h` and `CSI ? 2026 l` (inspired by Ghostty) and renders fixed-metric monospace cells on Canvas to eliminate TUI flicker and box-drawing gaps. |
@@ -58,7 +60,7 @@ Historical ADRs (`001`–`013`) are preserved for architectural lineage per ADR 
 
 ---
 
-## 3. System context (v1.0 Shipped + v2.0 Target Additions)
+## 3. System context (v1.0 Implemented + v2.0 Target Additions)
 
 ```mermaid
 flowchart LR
