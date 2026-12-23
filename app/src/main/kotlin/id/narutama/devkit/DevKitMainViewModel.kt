@@ -759,20 +759,10 @@ class DevKitMainViewModel(
             return _uiState.value.takeIf { it.activeProject?.id == project.id }?.buildModel
         }
         _uiState.update {
-            if (it.activeProject?.id == project.id) it.copy(buildModel = model, runTarget = model?.let { resolveRunTarget(project.id, it) })
+            if (it.activeProject?.id == project.id) it.copy(buildModel = model, runTarget = model?.let { resolveRunTarget(it, runTargets.getString(project.id, null)) })
             else it
         }
         return model
-    }
-
-    private fun debugTargets(model: ProjectBuildModel): List<RunTarget> = model.modules.flatMap { module ->
-        module.variants.filter { it.debuggable }.map { RunTarget(module.path, it.name) }
-    }
-
-    private fun resolveRunTarget(projectId: String, model: ProjectBuildModel): RunTarget? {
-        val saved = runTargets.getString(projectId, null)
-        val targets = debugTargets(model)
-        return targets.firstOrNull { "${it.module}/${it.variant}" == saved } ?: targets.singleOrNull()
     }
 
     fun selectRunTarget(target: RunTarget) {
@@ -802,7 +792,7 @@ class DevKitMainViewModel(
             try {
                 if (!editorController.flushDirtyTabsForBuild(proj.id)) return@launch
                 val model = loadBuildModel(proj)
-                val target = model?.let { resolveRunTarget(proj.id, it) }
+                val target = model?.let { resolveRunTarget(it, runTargets.getString(proj.id, null)) }
                 if (task != BuildTask.SYNC_PROJECT && model != null) {
                     if (model.stale) {
                         postMessage("Gradle configuration changed. Sync the project before building.")

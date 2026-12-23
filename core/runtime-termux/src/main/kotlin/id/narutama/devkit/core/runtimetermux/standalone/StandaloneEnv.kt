@@ -52,6 +52,8 @@ internal object StandaloneUtils {
 
     fun sha256Hex(bytes: ByteArray): String = Sha256Hasher.sha256Hex(bytes)
 
+    fun revHex(file: File): String = Sha256Hasher.sha256Hex(file).take(16)
+
     fun revHex(bytes: ByteArray): String = sha256Hex(bytes).take(16)
 
     fun gradleProperty(file: File, key: String): String? {
