@@ -23,11 +23,20 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - run: ./gradlew :core:model:test :core:common:test testDebugUnitTest lintDebug :app:compileDebugAndroidTestKotlin --continue
 
+      - name: Check packaging fails clearly without a local payload
+        run: |
+          if ./gradlew --offline :app:verifyEmbeddedRuntimePayload -PnarutamaEmbeddedPayload="$RUNNER_TEMP/missing-runtime" > "$RUNNER_TEMP/verify.log" 2>&1; then
+            echo "Unexpected success without runtime"
+            exit 1
+          fi
+          grep -F "Local ARM64 payload required" "$RUNNER_TEMP/verify.log"
+
   bridge:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
+      - run: for script in runtime/device/*.sh; do bash -n "$script"; done
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

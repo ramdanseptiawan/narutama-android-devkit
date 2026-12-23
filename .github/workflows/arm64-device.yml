@@ -3,6 +3,10 @@ name: ARM64 Device Smoke
 on:
   workflow_dispatch:
     inputs:
+      cold_offline:
+        description: Independent first builds on a clean offline test device
+        type: boolean
+        default: false
       warm_runs:
         description: Repeated warm builds per fixture
         type: number
@@ -25,7 +29,12 @@ jobs:
       WARM_RUNS: ${{ inputs.warm_runs }}
     steps:
       - uses: actions/checkout@v6
-      - run: runtime/device/arm64-smoke.sh "${DEVICE_SERIAL:?Set NARUTAMA_TEST_DEVICE_SERIAL}" "$RUNNER_TEMP/narutama-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$WARM_RUNS"
+      - name: Verify independent first builds
+        if: inputs.cold_offline
+        run: runtime/device/cold-offline.sh "${DEVICE_SERIAL:?Set NARUTAMA_TEST_DEVICE_SERIAL}" "$RUNNER_TEMP/narutama-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        shell: bash
+      - if: ${{ !inputs.cold_offline }}
+        run: runtime/device/arm64-smoke.sh "${DEVICE_SERIAL:?Set NARUTAMA_TEST_DEVICE_SERIAL}" "$RUNNER_TEMP/narutama-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$WARM_RUNS"
         shell: bash
       - uses: actions/upload-artifact@v7
         if: always()

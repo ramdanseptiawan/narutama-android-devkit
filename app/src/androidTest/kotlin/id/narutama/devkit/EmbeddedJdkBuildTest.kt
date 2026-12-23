@@ -35,6 +35,8 @@ class EmbeddedJdkBuildTest {
     @Test
     fun buildsBothTemplatesOfflineAndExportsVerifiedApk() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val coldFixture = InstrumentationRegistry.getArguments().getString("coldFixture")
+        require(coldFixture == null || coldFixture in setOf("java", "compose"))
         val repeatCount = InstrumentationRegistry.getArguments().getString("warmRuns", "2").toInt()
         require(repeatCount in 1..50)
         val output = context.cacheDir.resolve("arm64-smoke").apply { mkdirs() }
@@ -58,6 +60,7 @@ class EmbeddedJdkBuildTest {
                     "Smoke", "dev.narutama.smoke.composefixture", ProjectTemplate.KOTLIN_COMPOSE, "agp90-api36-arm64"
                 )
                 for ((label, project) in listOf("java" to javaProject, "compose" to composeProject)) {
+                    if (coldFixture != null && label != coldFixture) continue
                     if (label == "java") {
                         val terminal = runtime.startTerminal(TerminalRequest(project.id, AgentId.SHELL))
                         try {
@@ -79,7 +82,7 @@ class EmbeddedJdkBuildTest {
                     }
                     val source = home.resolve(project.relativeRootId).resolve("app/src/main")
                         .walkTopDown().first { it.name == "MainActivity.java" || it.name == "MainActivity.kt" }
-                    val stages = listOf(if (label == "java") "cold" else "new_project") +
+                    val stages = if (coldFixture != null) listOf("cold") else listOf(if (label == "java") "cold" else "new_project") +
                         List(repeatCount) { "warm" } + "incremental"
                     for ((index, stage) in stages.withIndex()) {
                         if (stage == "incremental") source.appendText("\n// Device smoke incremental build\n")
@@ -93,11 +96,12 @@ class EmbeddedJdkBuildTest {
                         val apk = runtime.listArtifacts(project.id)
                             .first { it.id in result.artifactIds && it.type == "APK" }
                         assertTrue(apk.signatureVerified)
-                        if (stage == "incremental") {
+                        if (coldFixture != null || stage == "incremental") {
                             runtime.stageArtifactToLocalFile(apk.id, File(output, "$label.apk"))
                         }
                     }
                 }
+                if (coldFixture != null) return@runBlocking Unit
                 cancelRunningBuild(runtime, javaProject, home, report)
                 runBuild(
                     runtime, report, "java", "rebuild_after_cancel",
