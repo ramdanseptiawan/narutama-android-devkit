@@ -4,7 +4,7 @@ import tempfile
 import unittest
 import zipfile
 
-from release_evidence import PAYLOAD_ENTRY, make_spdx
+from release_evidence import PAYLOAD_ENTRY, check_preview_inventory, make_spdx
 
 
 class ReleaseEvidenceTest(unittest.TestCase):
@@ -25,3 +25,15 @@ class ReleaseEvidenceTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(b'JAVA_VERSION="17"').hexdigest(), nested["checksums"][1]["checksumValue"])
             self.assertIn("./lib/arm64-v8a/libtest.so", by_name)
             self.assertEqual(len(by_name), len(document["relationships"]))
+
+    def test_preview_rejects_native_and_embedded_agents(self):
+        for path in (
+            "./lib/arm64-v8a/libnarutama_agent_codex.so",
+            f"./{PAYLOAD_ENTRY}!/bin/claude",
+            f"./{PAYLOAD_ENTRY}!/agents/inventory.json",
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Optional AI CLI"):
+                check_preview_inventory({"files": [{"fileName": path}]})
+
+    def test_preview_accepts_jdk_management_agent(self):
+        check_preview_inventory({"files": [{"fileName": "./lib/arm64-v8a/libnarutama_jdk_libmanagement_agent.so"}]})

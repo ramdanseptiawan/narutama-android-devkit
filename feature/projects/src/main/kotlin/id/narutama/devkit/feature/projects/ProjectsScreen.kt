@@ -150,7 +150,7 @@ fun ProjectsScreen(
             text = {
                 Text(
                     "Gradle builds execute arbitrary code defined in build.gradle.kts, plugins, and wrapper JARs. " +
-                        "AI CLI agents also run under the shared runtime UID.\n\n" +
+                        "Builds, Git, terminals and AI tools share Narutama’s Android identity. Code can read or change other projects and files accessible to the app.\n\n" +
                         "Workspace: ${target.displayName}\n" +
                         "Origin: ${target.remoteUrl ?: "Local Template / Imported Archive"}\n\n" +
                         "Keep Read-Only to inspect source safely, or grant Trusted Execution to enable builds and AI PTY."

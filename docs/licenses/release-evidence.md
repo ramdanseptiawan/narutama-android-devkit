@@ -1,6 +1,13 @@
 # Standalone APK release evidence
 
-Build and sign the APK using the [release instructions](../../README.md#4-16-kb-elf-page-alignment--signing-android-1516-ready). Then run `runtime/standalone/release_evidence.py` against the final APK. It checks ELF and ZIP alignment for ARM64 native libraries, verifies the APK signature with Android Build Tools, and emits `SHA256SUMS` plus an SPDX 2.3 file inventory. The inventory includes files in the embedded runtime archive as well as the native libraries in the APK. License fields use `NOASSERTION` until reviewed. Newly packaged payloads also include `assets/narutama-embedded/manifest.json` with SHA-256 digests for package inputs and component groups.
+Build and sign the APK using the [release instructions](../../README.md#4-16-kb-elf-page-alignment--signing-android-1516-ready). Then run `runtime/standalone/release_evidence.py --base-preview` against the final APK. It checks ELF and ZIP alignment for ARM64 native libraries, verifies the APK signature with Android Build Tools, and emits `SHA256SUMS` plus an SPDX 2.3 file inventory. The inventory includes files in the embedded runtime archive as well as the native libraries in the APK. License fields use `NOASSERTION` until reviewed. Newly packaged payloads also include `assets/narutama-embedded/manifest.json` with SHA-256 digests for package inputs and component groups.
+
+For a base preview, use the following command. The extra check rejects known bundled AI CLI paths in the final APK and nested payload. It cannot establish permission to redistribute the remaining components. See the [payload review](payload-review.md).
+
+```sh
+python3 runtime/standalone/release_evidence.py --base-preview /path/to/signed.apk \
+  --build-tools "$ANDROID_HOME/build-tools/36.0.0" --output /path/to/new-evidence
+```
 
 Before making a public release, record the following for the exact APK and runtime payload:
 

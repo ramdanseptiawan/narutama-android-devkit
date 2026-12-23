@@ -5,6 +5,7 @@
 /.kotlin/
 /build/
 /build-logic/.gradle/
+/build-logic/.kotlin/
 /build-logic/*/build/
 /app/build/
 /core/*/build/
@@ -21,6 +22,8 @@ local.properties
 *.dex
 
 # Secrets & Signing Keys (SEC-02 / NFR-07)
+*.p12
+*.pfx
 *.jks
 *.keystore
 *.pem

@@ -12,6 +12,7 @@ import tempfile
 import zipfile
 
 from align_native_apk import verify as verify_native_alignment
+from strip_agent_clis import is_agent_path
 
 
 PAYLOAD_ENTRY = "assets/narutama-embedded/payload.zip"
@@ -102,11 +103,23 @@ def make_spdx(apk):
     }
 
 
+def check_preview_inventory(document):
+    """Reject known optional CLI files before issuing base preview evidence."""
+    prefix = f"./{PAYLOAD_ENTRY}!/"
+    for item in document["files"]:
+        path = item["fileName"]
+        if path.startswith("./lib/arm64-v8a/libnarutama_agent_") or (
+            path.startswith(prefix) and is_agent_path(path.removeprefix(prefix))
+        ):
+            raise ValueError(f"Optional AI CLI in base preview: {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("apk", type=Path)
     parser.add_argument("--build-tools", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path, help="New directory for release evidence.")
+    parser.add_argument("--base-preview", action="store_true", help="Reject known bundled AI CLI files.")
     args = parser.parse_args()
 
     verify_native_alignment(args.apk)
@@ -119,6 +132,8 @@ def main():
         check=True,
     )
     digest, document = make_spdx(args.apk)
+    if args.base_preview:
+        check_preview_inventory(document)
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "SHA256SUMS").write_text(f"{digest}  {args.apk.name}\n", encoding="utf-8")
     (args.output / f"{args.apk.name}.spdx.json").write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
