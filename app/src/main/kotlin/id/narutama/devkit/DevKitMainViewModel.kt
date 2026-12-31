@@ -10,6 +10,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.core.net.toUri
 import androidx.core.content.edit
 import id.narutama.devkit.core.database.EditorDraftRecord
 import id.narutama.devkit.core.model.AgentAdapterInfo
@@ -303,7 +304,6 @@ class DevKitMainViewModel(
         uiState = _uiState,
         editorWrites = editorController.editorWrites,
         postMessage = ::postMessage,
-        reloadTabFromDisk = editorController::reloadTabFromDisk,
         refreshTabsAfterCheckout = editorController::refreshTabsAfterCheckout,
         generateEd25519SshKey = { container.standaloneBackend.generateEd25519SshKey() }
     )
@@ -634,7 +634,7 @@ class DevKitMainViewModel(
         pendingGitLabClone = PendingGitLabClone(request, authorization)
         _uiState.update { it.copy(gitLabCloneSignInPending = true) }
         try {
-            appContext.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(authorization.browserUrl)).apply {
+            appContext.startActivity(Intent(Intent.ACTION_VIEW, authorization.browserUrl.toUri()).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             })
         } catch (_: android.content.ActivityNotFoundException) {
@@ -692,13 +692,24 @@ class DevKitMainViewModel(
 
     fun setProjectTrust(project: Project, trustState: TrustState) {
         viewModelScope.launch {
-            val updated = backend.setProjectTrust(project.id, trustState)
+            val updated = try {
+                backend.setProjectTrust(project.id, trustState)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postMessage(e.message ?: "Could not update project trust.")
+                return@launch
+            }
             val projects = backend.listProjects()
             _uiState.update { st ->
                 st.copy(
                     projects = projects,
                     activeProject = if (st.activeProject?.id == updated.id) updated else st.activeProject
                 )
+            }
+            if (_uiState.value.activeProject?.id == updated.id) {
+                runCatching { loadWorkspaceForProject(updated, openMainFile = false) }
+                    .onFailure { postMessage(it.message ?: "Refresh workspace to see updated permissions.") }
             }
             postMessage("Trust state for '${updated.displayName}' set to ${trustState.label}.")
         }
@@ -889,6 +900,38 @@ class DevKitMainViewModel(
         viewModelScope.launch(Dispatchers.IO) {
             container.wirelessAdbManager.disconnect()
             postMessage("Wireless ADB disconnected.")
+        }
+    }
+
+    val hasEmulatorPreview by lazy { appContext.assets.list("emudroidlite")?.contains("emudroid.wasm") == true }
+    private var previewJob: Job? = null
+
+    fun previewApk(artifact: Artifact) {
+        if (!hasEmulatorPreview || previewJob?.isActive == true) return
+        previewJob = viewModelScope.launch {
+            var staged: File? = null
+            try {
+                val apk = withContext(Dispatchers.IO) {
+                    val file = stageApk(artifact)
+                    staged = file
+                    verifyStagedApk(file, artifact)
+                    val info = appContext.packageManager.getPackageArchiveInfo(file.path, 0)
+                    val minSdk = info?.applicationInfo?.minSdkVersion ?: error("Cannot read APK manifest.")
+                    require(minSdk <= 30) { "APK needs API $minSdk. EmuDroid Lite supports API 30." }
+                    file
+                }
+                appContext.startActivity(Intent(appContext, EmulatorPreviewActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    putExtra(EmulatorPreviewActivity.APK_NAME, apk.name)
+                })
+                staged = null // The activity now owns the temporary file.
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                postMessage("EmuDroid Lite preview failed: ${e.message}")
+            } finally {
+                staged?.delete()
+            }
         }
     }
 
@@ -1181,7 +1224,7 @@ class DevKitMainViewModel(
 
     fun uninstallAgentPack(agentId: AgentId) {
         val packageName = AgentPackCatalog.packageNameFor(agentId) ?: return
-        val intent = Intent(Intent.ACTION_DELETE, Uri.parse("package:$packageName")).apply {
+        val intent = Intent(Intent.ACTION_DELETE, "package:$packageName".toUri()).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         _platformIntents.tryEmit(intent)
@@ -1311,15 +1354,6 @@ class DevKitMainViewModel(
     }
 
     fun refreshOpenTabSymbols() = editorController.refreshOpenTabSymbols()
-
-    fun openDeveloperOptions() {
-        runCatching {
-            val intent = Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            _platformIntents.tryEmit(intent)
-        }
-    }
 
     override fun onCleared() {
         super.onCleared()

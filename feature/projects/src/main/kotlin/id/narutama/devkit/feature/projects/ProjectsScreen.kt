@@ -1,5 +1,6 @@
 package id.narutama.devkit.feature.projects
 
+import id.narutama.devkit.core.designsystem.ProjectTrustDialog
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -102,6 +103,7 @@ fun ProjectsScreen(
     onOpenWorkspace: (Project) -> Unit,
     onQuickBuildProject: (Project) -> Unit = {},
     onInstallRecentArtifact: (Artifact) -> Unit = {},
+    onPreviewApk: ((Artifact) -> Unit)? = null,
     onRenameProject: (Project, String) -> Unit = { _, _ -> },
     onToggleTrust: (Project, TrustState) -> Unit,
     onDeleteProject: (Project, Boolean) -> Unit,
@@ -144,39 +146,7 @@ fun ProjectsScreen(
 
     // Per-Project Trust Prompt before Gradle execution or AI CLI access (SEC-01)
     trustReviewTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { trustReviewTarget = null },
-            title = { Text("Repository Execution Trust Review") },
-            text = {
-                Text(
-                    "Gradle builds execute arbitrary code defined in build.gradle.kts, plugins, and wrapper JARs. " +
-                        "Builds, Git, terminals and AI tools share Narutama’s Android identity. Code can read or change other projects and files accessible to the app.\n\n" +
-                        "Workspace: ${target.displayName}\n" +
-                        "Origin: ${target.remoteUrl ?: "Local Template / Imported Archive"}\n\n" +
-                        "Keep Read-Only to inspect source safely, or grant Trusted Execution to enable builds and AI PTY."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onToggleTrust(target, TrustState.TRUSTED_EXECUTION)
-                        trustReviewTarget = null
-                    }
-                ) {
-                    Text("Trust & Enable Execution")
-                }
-            },
-            dismissButton = {
-                OutlinedButton(
-                    onClick = {
-                        onToggleTrust(target, TrustState.UNTRUSTED_READ_ONLY)
-                        trustReviewTarget = null
-                    }
-                ) {
-                    Text("Keep Read-Only")
-                }
-            }
-        )
+        ProjectTrustDialog(target, onDismiss = { trustReviewTarget = null }) { onToggleTrust(target, it) }
     }
 
     renameTarget?.let { target ->
@@ -369,12 +339,8 @@ fun ProjectsScreen(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Column {
                                 Text(
                                     text = "Latest Verified Artifact",
                                     style = MaterialTheme.typography.labelSmall,
@@ -387,13 +353,19 @@ fun ProjectsScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (latest.type.equals("APK", ignoreCase = true)) {
-                                FilledTonalButton(
-                                    onClick = { onInstallRecentArtifact(latest) },
-                                    shape = RoundedCornerShape(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-                                ) {
-                                    Text("Install APK", maxLines = 1)
+                            if (latest.isDirectlyInstallable && latest.signatureVerified) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilledTonalButton(
+                                        onClick = { onInstallRecentArtifact(latest) },
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text("Install APK")
+                                    }
+                                    if (onPreviewApk != null) {
+                                        OutlinedButton(onClick = { onPreviewApk(latest) }) {
+                                            Text("Preview in Emulator")
+                                        }
+                                    }
                                 }
                             }
                         }

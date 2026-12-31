@@ -22,6 +22,22 @@ import org.junit.Test
 class GitAndTerminalControllerTest {
 
     @Test
+    fun dirtyEditorPreventsGitDiscardAndConflictResolution() = runTest {
+        val state = MutableStateFlow(DevKitUiState(
+            telemetry = testTelemetry(),
+            activeProject = testProject(),
+            openEditorTabs = listOf(id.narutama.devkit.feature.workspace.OpenEditorTab("App.kt", "draft", "rev", isDirty = true))
+        ))
+        val messages = mutableListOf<String>()
+        val controller = GitWorkflowController(this, FakeRuntimeBackend(), state, Mutex(), messages::add, {}, { "" })
+        controller.discardGitFile("App.kt")
+        controller.resolveGitConflict("App.kt", true)
+        advanceUntilIdle()
+        assertEquals(2, messages.count { it.contains("editor draft") })
+        assertEquals("draft", state.value.openEditorTabs.single().content)
+    }
+
+    @Test
     fun `loadGitRemoteBranches redacts secrets in error messages`() = runTest {
         val project = testProject()
         val backend = FakeRuntimeBackend().apply {
@@ -34,7 +50,6 @@ class GitAndTerminalControllerTest {
             uiState = state,
             editorWrites = Mutex(),
             postMessage = {},
-            reloadTabFromDisk = {},
             refreshTabsAfterCheckout = {},
             generateEd25519SshKey = { "ssh-ed25519 AAAA" }
         )
@@ -60,7 +75,6 @@ class GitAndTerminalControllerTest {
             uiState = state,
             editorWrites = Mutex(),
             postMessage = { messages += it },
-            reloadTabFromDisk = {},
             refreshTabsAfterCheckout = {},
             generateEd25519SshKey = { "ssh-ed25519 AAAA" }
         )

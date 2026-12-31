@@ -96,6 +96,8 @@ Use a directory containing `assets/narutama-embedded/` and `jniLibs/arm64-v8a/`.
 
 The standalone build installs under application ID `id.narutama.devkit.standalone` with OpenJDK 17, Gradle 9.1.0, AGP 9.0.1, and Android SDK 36.
 
+For a local base preview on macOS or Linux, set `ANDROID_HOME`, prepare the Gradle cache and use an ARM64 payload without optional AI CLIs. Run `runtime/standalone/local-preview.sh /path/to/base-payload`. The script builds offline, signs with the standard Android debug key, checks 16 KiB alignment and produces an APK, SHA-256 and SPDX inventory under `build/previews/`. Keep this debug build local while [redistribution review](docs/licenses/payload-review.md) is pending.
+
 ### 2. Custom ARM64 Payload & Offline-First Maven Seeding
 To build a custom ARM64 payload from scratch, use `runtime/standalone/package_dev_payload.py --help`. To pre-seed an offline Maven repository for clean offline template builds:
 

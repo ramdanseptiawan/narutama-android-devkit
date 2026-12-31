@@ -19,7 +19,7 @@ data class PhantomProcessProbe(
 class DeviceTelemetryReader(private val context: Context) {
     fun isThermalThrottled(): Boolean {
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        return pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE
+        return runCatching { pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE }.getOrDefault(false)
     }
 
     fun registerThermalListener(onStatusChanged: (Int) -> Unit): PowerManager.OnThermalStatusChangedListener {
@@ -46,7 +46,7 @@ class DeviceTelemetryReader(private val context: Context) {
         return if (monitorEnabled == 0) {
             PhantomProcessProbe(
                 atRisk = false,
-                statusLabel = "Disabled (Safe)",
+                statusLabel = "Disabled",
                 detail = "Child process restrictions are disabled on Android ${Build.VERSION.RELEASE}."
             )
         } else {
@@ -54,7 +54,7 @@ class DeviceTelemetryReader(private val context: Context) {
                 atRisk = true,
                 statusLabel = "Restriction Active",
                 detail = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) may terminate long-running Gradle workers or AI CLI subprocesses (SIGKILL / exit 137).",
-                remediation = "Open Developer Options -> enable 'Disable child process restrictions'."
+                remediation = "Try low resource mode and close unused terminal sessions."
             )
         }
     }
@@ -69,7 +69,7 @@ class DeviceTelemetryReader(private val context: Context) {
         val availRamMiB = memInfo.availMem / (1024L * 1024L)
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-        val thermalLabel = when (pm.currentThermalStatus) {
+        val thermalLabel = when (runCatching { pm.currentThermalStatus }.getOrNull()) {
             PowerManager.THERMAL_STATUS_NONE -> "Nominal"
             PowerManager.THERMAL_STATUS_LIGHT -> "Warm (Light)"
             PowerManager.THERMAL_STATUS_MODERATE -> "Moderate Load"
@@ -77,7 +77,7 @@ class DeviceTelemetryReader(private val context: Context) {
             PowerManager.THERMAL_STATUS_CRITICAL,
             PowerManager.THERMAL_STATUS_EMERGENCY,
             PowerManager.THERMAL_STATUS_SHUTDOWN -> "Critical Thermal!"
-            else -> "Nominal"
+            else -> "Unknown"
         }
 
         val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"

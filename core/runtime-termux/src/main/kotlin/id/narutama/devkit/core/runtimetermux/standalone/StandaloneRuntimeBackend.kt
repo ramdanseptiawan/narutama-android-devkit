@@ -1,5 +1,8 @@
 package id.narutama.devkit.core.runtimetermux.standalone
 
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import id.narutama.devkit.core.common.deleteTreeWithoutFollowingLinks
 import android.os.Build
 import id.narutama.devkit.core.common.Sha256Hasher
 import id.narutama.devkit.core.common.SafePathValidator
@@ -93,6 +96,7 @@ class StandaloneRuntimeBackend(
             for (write in buildWrites) runCatching { write() }
         }
     }
+    private val executionLock = Mutex()
     private val projects = ConcurrentHashMap<String, Project>()
     private val ptySessions = ConcurrentHashMap<String, PtySessionHost>()
     private val openAiSessions = ConcurrentHashMap<String, OpenAiTerminalSession>()
@@ -153,6 +157,7 @@ class StandaloneRuntimeBackend(
         }
     }
 
+    @Synchronized
     private fun saveProjects() {
         val cfg = requireConfig()
         val target = projectsIndexFile(cfg)
@@ -165,18 +170,15 @@ class StandaloneRuntimeBackend(
         }
     }
 
-    private fun resolveSafePath(projectId: String, relativePath: String): File {
+    private fun workspace(projectId: String): WorkspaceFiles {
         val cfg = requireConfig()
         val project = projects[projectId] ?: error("Project $projectId not found.")
-        val root = File(cfg.homeDir, project.relativeRootId).canonicalFile
-        if (relativePath.isBlank()) return root
-        val normalized = SafePathValidator.normalizeRelativePath(relativePath)
-        val target = File(root, normalized).canonicalFile
-        if (target != root && !target.path.startsWith(root.path + File.separator)) {
-            throw DevKitException.SecurityViolationException("Path escapes canonical project root: $relativePath")
-        }
-        return target
+        val root = File(cfg.homeDir, project.relativeRootId)
+        require(root.parentFile == cfg.projectsDir && root.name !in setOf(".", ".."))
+        return WorkspaceFiles(root)
     }
+
+    private fun resolveSafePath(projectId: String, relativePath: String) = workspace(projectId).resolve(relativePath)
 
     // ── Capabilities, Pairing (No-Op In-Process), Doctor & Cache ──
 
@@ -466,12 +468,25 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun setProjectTrust(projectId: String, trustState: TrustState): Project = withContext(ioDispatcher) {
-        val existing = projects[projectId] ?: error("Project $projectId not found.")
-        val updated = existing.copy(trustState = trustState)
-        projects[projectId] = updated
-        saveProjects()
-        database.upsertProject(updated)
-        updated
+        executionLock.withLock {
+            val existing = projects[projectId] ?: error("Project $projectId not found.")
+            val updated = existing.copy(trustState = trustState)
+            synchronized(fileLock) {
+                projects[projectId] = updated
+                try {
+                    saveProjects()
+                } catch (e: Exception) {
+                    projects[projectId] = existing
+                    throw e
+                }
+            }
+            if (trustState != TrustState.TRUSTED_EXECUTION) {
+                buildEngine.cancelProject(projectId)
+                listTerminalSessions(projectId).forEach { stopTerminal(it.id) }
+            }
+            database.upsertProject(updated)
+            updated
+        }
     }
 
     override suspend fun renameProject(projectId: String, displayName: String): Project = withContext(ioDispatcher) {
@@ -484,41 +499,18 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun deleteProject(projectId: String, deleteCanonicalFiles: Boolean) = withContext(ioDispatcher) {
-        val existing = projects.remove(projectId)
+        if (deleteCanonicalFiles && projects.containsKey(projectId)) {
+            val files = workspace(projectId)
+            if (files.resolve("").exists()) deleteTreeWithoutFollowingLinks(files.resolve(""))
+        }
+        projects.remove(projectId)
         saveProjects()
         database.deleteProjectMetadata(projectId)
-        if (deleteCanonicalFiles && existing != null) {
-            File(requireConfig().homeDir, existing.relativeRootId).deleteRecursively()
-        }
         Unit
     }
 
     override suspend fun searchInFiles(projectId: String, query: String, caseSensitive: Boolean): List<ProjectSearchMatch> =
-        withContext(ioDispatcher) {
-            if (query.isBlank()) return@withContext emptyList()
-            val root = resolveSafePath(projectId, "")
-            val matches = mutableListOf<ProjectSearchMatch>()
-            val ignoredDirs = setOf(".git", ".gradle", "build", ".idea", "node_modules")
-            root.walkTopDown()
-                .onEnter { it == root || it.name !in ignoredDirs }
-                .filter { it.isFile && it.length() <= 512 * 1024 }
-                .forEach { file ->
-                    if (matches.size >= 200) return@forEach
-                    val rel = file.relativeTo(root).invariantSeparatorsPath
-                    runCatching {
-                        file.useLines { seq ->
-                            seq.forEachIndexed { idx, line ->
-                                if (matches.size >= 200) return@forEachIndexed
-                                val col = line.indexOf(query, ignoreCase = !caseSensitive)
-                                if (col >= 0) {
-                                    matches += ProjectSearchMatch(rel, idx + 1, col + 1, line.trim().take(160))
-                                }
-                            }
-                        }
-                    }
-                }
-            matches
-        }
+        withContext(ioDispatcher) { workspace(projectId).search(query, caseSensitive) }
 
     override suspend fun listFiles(projectId: String, relativePath: String, recursive: Boolean): List<FileEntry> =
         withContext(ioDispatcher) {
@@ -531,8 +523,8 @@ class StandaloneRuntimeBackend(
             val entries = mutableListOf<FileEntry>()
             if (recursive) {
                 dir.walkTopDown()
-                    .onEnter { it == dir || it.name !in skip }
-                    .filter { it != dir }
+                    .onEnter { it == dir || (it.name !in skip && !Files.isSymbolicLink(it.toPath())) }
+                    .filter { it != dir && !Files.isSymbolicLink(it.toPath()) }
                     .forEach { f ->
                         entries += FileEntry(
                             name = f.name,
@@ -544,7 +536,7 @@ class StandaloneRuntimeBackend(
                     }
             } else {
                 dir.listFiles().orEmpty()
-                    .filter { it.name !in skip }
+                    .filter { it.name !in skip && !Files.isSymbolicLink(it.toPath()) }
                     .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
                     .forEach { f ->
                         entries += FileEntry(
@@ -587,16 +579,11 @@ class StandaloneRuntimeBackend(
         expectedRevision: String,
         forceOverwrite: Boolean
     ): FileRevision = withContext(ioDispatcher) {
-        val file = resolveSafePath(projectId, relativePath)
-        if (file.isFile && !forceOverwrite && expectedRevision.isNotBlank()) {
-            val currentRev = StandaloneUtils.revHex(file)
-            if (currentRev != expectedRevision) {
-                throw DevKitException.ConflictRevisionException(relativePath, expectedRevision, currentRev)
-            }
-        }
         val bytes = content.toByteArray(Charsets.UTF_8)
-        file.parentFile?.mkdirs()
-        file.writeBytes(bytes)
+        synchronized(fileLock) {
+            requireExecutionTrust(projectId)
+            workspace(projectId).write(relativePath, bytes, expectedRevision, forceOverwrite)
+        }
         FileRevision(
             relativePath = relativePath,
             revision = StandaloneUtils.revHex(bytes),
@@ -606,29 +593,13 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun performFileAction(projectId: String, action: FileAction): Unit = withContext(ioDispatcher) {
-        when (action) {
-            is FileAction.CreateFile -> {
-                val f = resolveSafePath(projectId, action.relativePath)
-                f.parentFile?.mkdirs()
-                f.writeText(action.initialContent)
-            }
-            is FileAction.CreateDirectory -> {
-                resolveSafePath(projectId, action.relativePath).mkdirs()
-            }
-            is FileAction.Rename -> {
-                val src = resolveSafePath(projectId, action.fromRelativePath)
-                val dst = resolveSafePath(projectId, action.toRelativePath)
-                dst.parentFile?.mkdirs()
-                check(src.renameTo(dst)) { "Could not rename ${action.fromRelativePath}" }
-            }
-            is FileAction.Delete -> {
-                resolveSafePath(projectId, action.relativePath).deleteRecursively()
-            }
+        synchronized(fileLock) {
+            requireExecutionTrust(projectId)
+            workspace(projectId).applyAction(action)
         }
-        Unit
     }
 
-    // ── Git Operations ──
+    private val fileLock = Any()
 
     private fun runGit(
         projectId: String,
@@ -637,6 +608,7 @@ class StandaloneRuntimeBackend(
         withAuth: Boolean = false,
         authRemoteUrl: String? = null
     ): Triple<Int, String, String> {
+        requireExecutionTrust(projectId)
         val cfg = requireConfig()
         val root = resolveSafePath(projectId, "")
         val env = if (withAuth && gitCredentialVault != null) {
@@ -654,6 +626,7 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitStatus(projectId: String): GitStatus = withContext(ioDispatcher) {
+        if (projects[projectId]?.trustState != TrustState.TRUSTED_EXECUTION) return@withContext GitStatus(projectId = projectId, branch = "read-only")
         val root = resolveSafePath(projectId, "")
         if (!File(root, ".git").exists()) {
             return@withContext GitStatus(projectId = projectId, branch = "no-git")
@@ -699,6 +672,7 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitDiff(projectId: String): GitDiff = withContext(ioDispatcher) {
+        if (projects[projectId]?.trustState != TrustState.TRUSTED_EXECUTION) return@withContext GitDiff(projectId, emptyList(), truncated = false)
         val (_, diffOut, _) = runGit(projectId, "diff", "HEAD")
         val hunks = mutableListOf<GitDiffHunk>()
         val sections = diffOut.split(Regex("(?=^diff --git )", RegexOption.MULTILINE)).filter { it.isNotBlank() }
@@ -718,19 +692,20 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitStageFile(projectId: String, relativePath: String): GitStatus = withContext(ioDispatcher) {
-        runGit(projectId, "add", "--", SafePathValidator.normalizeRelativePath(relativePath))
+        runGit(projectId, "--literal-pathspecs", "add", "--", SafePathValidator.normalizeRelativePath(relativePath))
         gitStatus(projectId)
     }
 
     override suspend fun gitUnstageFile(projectId: String, relativePath: String): GitStatus = withContext(ioDispatcher) {
-        runGit(projectId, "reset", "HEAD", "--", SafePathValidator.normalizeRelativePath(relativePath))
+        runGit(projectId, "--literal-pathspecs", "reset", "HEAD", "--", SafePathValidator.normalizeRelativePath(relativePath))
         gitStatus(projectId)
     }
 
     override suspend fun gitDiscardFile(projectId: String, relativePath: String): GitStatus = withContext(ioDispatcher) {
         val rel = SafePathValidator.normalizeRelativePath(relativePath)
-        val (rc, _, _) = runGit(projectId, "checkout", "--", rel)
-        if (rc != 0) resolveSafePath(projectId, rel).delete()
+        require(rel.isNotEmpty() && !resolveSafePath(projectId, rel).isDirectory)
+        val (rc, _, error) = runGit(projectId, "--literal-pathspecs", "checkout", "--", rel)
+        check(rc == 0) { error.trim().ifBlank { "Git could not restore $rel." } }
         gitStatus(projectId)
     }
 
@@ -871,6 +846,7 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun gitCreateCheckpoint(projectId: String, label: String): GitCheckpoint? = withContext(ioDispatcher) {
+        requireExecutionTrust(projectId)
         val cfg = requireConfig()
         val root = resolveSafePath(projectId, "")
         if (!File(root, ".git").exists()) return@withContext null
@@ -942,6 +918,7 @@ class StandaloneRuntimeBackend(
         stageOnly: Boolean,
         reverse: Boolean
     ): GitStatus = withContext(ioDispatcher) {
+        requireExecutionTrust(projectId)
         val cfg = requireConfig()
         val root = resolveSafePath(projectId, "")
         val argv = buildList {
@@ -1000,9 +977,9 @@ class StandaloneRuntimeBackend(
     override suspend fun gitResolveConflict(projectId: String, relativePath: String, keepOurs: Boolean): GitStatus = withContext(ioDispatcher) {
         val rel = SafePathValidator.normalizeRelativePath(relativePath)
         val side = if (keepOurs) "--ours" else "--theirs"
-        val (rc, _, stderr) = runGit(projectId, "checkout", side, "--", rel)
+        val (rc, _, stderr) = runGit(projectId, "--literal-pathspecs", "checkout", side, "--", rel)
         if (rc != 0) error(stderr.trim().ifBlank { "Conflict resolution failed." })
-        runGit(projectId, "add", "--", rel)
+        runGit(projectId, "--literal-pathspecs", "add", "--", rel)
         gitStatus(projectId)
     }
 
@@ -1012,16 +989,14 @@ class StandaloneRuntimeBackend(
         buildEngine.projectBuildModel(projectId, resolveSafePath(projectId, ""))
     }
 
-    private fun requireExecutionTrust(projectId: String) {
-        val project = projects[projectId] ?: error("Project $projectId not found.")
-        if (project.trustState != TrustState.TRUSTED_EXECUTION) {
-            throw DevKitException.UntrustedProjectException(projectId)
-        }
-    }
+    private fun requireExecutionTrust(projectId: String) =
+        requireTrustedProject(projectId, projects[projectId]?.trustState)
 
     override suspend fun startBuild(request: BuildRequest): JobId = withContext(ioDispatcher) {
-        requireExecutionTrust(request.projectId)
-        buildEngine.startBuild(request, resolveSafePath(request.projectId, ""))
+        executionLock.withLock {
+            requireExecutionTrust(request.projectId)
+            buildEngine.startBuild(request, resolveSafePath(request.projectId, ""))
+        }
     }
 
     override suspend fun jobStatus(id: JobId): JobSnapshot = buildEngine.getJob(id)
@@ -1114,85 +1089,87 @@ class StandaloneRuntimeBackend(
             .sortedBy { it.createdAtEpochMs }
 
     override suspend fun startTerminal(request: TerminalRequest): TerminalId = withContext(ioDispatcher) {
-        requireExecutionTrust(request.projectId)
-        val cfg = requireConfig()
-        val root = resolveSafePath(request.projectId, "")
-        val tid = TerminalId("pty-${UUID.randomUUID().toString().replace("-", "").take(8)}")
-        val now = System.currentTimeMillis()
-        val title = "${request.agentId.cliBinary} · ${projects[request.projectId]?.displayName ?: "workspace"}"
+        executionLock.withLock {
+            requireExecutionTrust(request.projectId)
+            val cfg = requireConfig()
+            val root = resolveSafePath(request.projectId, "")
+            val tid = TerminalId("pty-${UUID.randomUUID().toString().replace("-", "").take(8)}")
+            val now = System.currentTimeMillis()
+            val title = "${request.agentId.cliBinary} · ${projects[request.projectId]?.displayName ?: "workspace"}"
 
-        if (request.agentId != AgentId.SHELL) {
-            runCatching { gitCreateCheckpoint(request.projectId, "pre-${request.agentId.cliBinary}") }
-        }
+            if (request.agentId != AgentId.SHELL) {
+                runCatching { gitCreateCheckpoint(request.projectId, "pre-${request.agentId.cliBinary}") }
+            }
 
-        if (request.agentId == AgentId.OPENAI_COMPATIBLE) {
-            val openAiCfg = request.openAiConfig ?: error("Configure the OpenAI-compatible agent first.")
-            val session = OpenAiTerminalSession(
+            if (request.agentId == AgentId.OPENAI_COMPATIBLE) {
+                val openAiCfg = request.openAiConfig ?: error("Configure the OpenAI-compatible agent first.")
+                val session = OpenAiTerminalSession(
+                    id = tid,
+                    projectId = request.projectId,
+                    title = title,
+                    projectRoot = root,
+                    config = openAiCfg,
+                    onExited = { rc ->
+                        sessionMeta[tid.value] = sessionMeta[tid.value]?.copy(
+                            state = TerminalSessionState.EXITED,
+                            connectionState = ClientConnectionState.DISCONNECTED,
+                            exitCode = rc
+                        ) ?: return@OpenAiTerminalSession
+                    },
+                    runtimeConfigProvider = { runtimeConfig }
+                )
+                openAiSessions[tid.value] = session
+                sessionMeta[tid.value] = TerminalSession(
+                    id = tid, projectId = request.projectId, agentId = request.agentId, title = title,
+                    state = TerminalSessionState.RUNNING, connectionState = ClientConnectionState.CONNECTED,
+                    cols = request.initialCols, rows = request.initialRows, createdAtEpochMs = now, lastAttachedAtEpochMs = now
+                )
+                return@withLock tid
+            }
+
+            val env = cfg.env.toMutableMap().apply {
+                put("TERM", "xterm-256color")
+                put("COLORTERM", "truecolor")
+                put("PWD", root.absolutePath)
+            }
+            val (executable, argv) = when (request.agentId) {
+                AgentId.SHELL -> cfg.bashBinary.absolutePath to listOf("bash", "-i")
+                else -> {
+                    val cli = File(cfg.toolchainRoot, "bin/${request.agentId.cliBinary}")
+                    if (cli.exists()) {
+                        cli.absolutePath to listOf(request.agentId.cliBinary)
+                    } else {
+                        cfg.bashBinary.absolutePath to listOf("bash", "-i", "-c", "echo '${request.agentId.cliBinary} is not bundled in this APK.'; exec bash -i")
+                    }
+                }
+            }
+            val host = PtySessionHost.spawn(
                 id = tid,
                 projectId = request.projectId,
+                agentId = request.agentId,
                 title = title,
-                projectRoot = root,
-                config = openAiCfg,
+                executable = executable,
+                argv = argv,
+                env = env,
+                cwd = root,
+                cols = request.initialCols,
+                rows = request.initialRows,
                 onExited = { rc ->
                     sessionMeta[tid.value] = sessionMeta[tid.value]?.copy(
                         state = TerminalSessionState.EXITED,
                         connectionState = ClientConnectionState.DISCONNECTED,
                         exitCode = rc
-                    ) ?: return@OpenAiTerminalSession
-                },
-                runtimeConfigProvider = { runtimeConfig }
+                    ) ?: return@spawn
+                }
             )
-            openAiSessions[tid.value] = session
+            ptySessions[tid.value] = host
             sessionMeta[tid.value] = TerminalSession(
                 id = tid, projectId = request.projectId, agentId = request.agentId, title = title,
                 state = TerminalSessionState.RUNNING, connectionState = ClientConnectionState.CONNECTED,
                 cols = request.initialCols, rows = request.initialRows, createdAtEpochMs = now, lastAttachedAtEpochMs = now
             )
-            return@withContext tid
+            tid
         }
-
-        val env = cfg.env.toMutableMap().apply {
-            put("TERM", "xterm-256color")
-            put("COLORTERM", "truecolor")
-            put("PWD", root.absolutePath)
-        }
-        val (executable, argv) = when (request.agentId) {
-            AgentId.SHELL -> cfg.bashBinary.absolutePath to listOf("bash", "-i")
-            else -> {
-                val cli = File(cfg.toolchainRoot, "bin/${request.agentId.cliBinary}")
-                if (cli.exists()) {
-                    cli.absolutePath to listOf(request.agentId.cliBinary)
-                } else {
-                    cfg.bashBinary.absolutePath to listOf("bash", "-i", "-c", "echo '${request.agentId.cliBinary} is not bundled in this APK.'; exec bash -i")
-                }
-            }
-        }
-        val host = PtySessionHost.spawn(
-            id = tid,
-            projectId = request.projectId,
-            agentId = request.agentId,
-            title = title,
-            executable = executable,
-            argv = argv,
-            env = env,
-            cwd = root,
-            cols = request.initialCols,
-            rows = request.initialRows,
-            onExited = { rc ->
-                sessionMeta[tid.value] = sessionMeta[tid.value]?.copy(
-                    state = TerminalSessionState.EXITED,
-                    connectionState = ClientConnectionState.DISCONNECTED,
-                    exitCode = rc
-                ) ?: return@spawn
-            }
-        )
-        ptySessions[tid.value] = host
-        sessionMeta[tid.value] = TerminalSession(
-            id = tid, projectId = request.projectId, agentId = request.agentId, title = title,
-            state = TerminalSessionState.RUNNING, connectionState = ClientConnectionState.CONNECTED,
-            cols = request.initialCols, rows = request.initialRows, createdAtEpochMs = now, lastAttachedAtEpochMs = now
-        )
-        tid
     }
 
     override suspend fun stageBuildDiagnostic(session: TerminalId, job: JobId, prompt: String) {
@@ -1201,6 +1178,7 @@ class StandaloneRuntimeBackend(
     }
 
     override suspend fun attachTerminal(id: TerminalId): TerminalConnection {
+        requireExecutionTrust(sessionMeta.getValue(id.value).projectId)
         openAiSessions[id.value]?.let { return it.attach() }
         ptySessions[id.value]?.let { return it.attach() }
         error("Terminal session ${id.value} not found.")

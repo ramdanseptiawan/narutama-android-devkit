@@ -121,6 +121,10 @@ internal class StandaloneBuildEngine(
         }
     }
 
+    fun cancelProject(projectId: String) {
+        jobs.values.filter { it.projectId == projectId && !it.status.isTerminal }.forEach { cancelJob(it.id) }
+    }
+
     fun cancelJob(id: JobId): JobSnapshot = synchronized(jobLock) {
         val current = getJob(id)
         if (current.status.isTerminal || current.status == JobStatus.CANCELLING) return current
@@ -374,7 +378,7 @@ internal class StandaloneBuildEngine(
                     add("--init-script")
                     add(sdkInit.canonicalSpaceSafe().path)
                 }
-                if (opts.parallelProjects) add("--parallel")
+                if (opts.lowResourceProfile) add("--no-parallel") else if (opts.parallelProjects) add("--parallel")
                 val aapt2 = cfg.aapt2Binary.absoluteFile
                 if (aapt2.isFile) {
                     // AGP requires the executable name "aapt2", even when linked to a packaged .so.

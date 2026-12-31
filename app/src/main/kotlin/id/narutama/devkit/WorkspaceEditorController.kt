@@ -1,5 +1,6 @@
 package id.narutama.devkit
 
+import id.narutama.devkit.core.common.SafePathValidator
 import id.narutama.devkit.core.common.BuildLogLocation
 import id.narutama.devkit.core.database.EditorDraftRecord
 import id.narutama.devkit.core.editor.ProjectSymbolIndex
@@ -7,6 +8,7 @@ import id.narutama.devkit.core.model.DevKitException
 import id.narutama.devkit.core.model.FileAction
 import id.narutama.devkit.core.model.FileEntry
 import id.narutama.devkit.core.model.Project
+import id.narutama.devkit.core.model.TrustState
 import id.narutama.devkit.core.runtimeapi.RuntimeBackend
 import id.narutama.devkit.feature.workspace.OpenEditorTab
 import kotlinx.coroutines.CancellationException
@@ -202,6 +204,8 @@ internal class WorkspaceEditorController(
 
     fun editTabContent(relativePath: String, newContent: String) {
         val proj = uiState.value.activeProject ?: return
+        if (proj.trustState != TrustState.TRUSTED_EXECUTION ||
+            uiState.value.openEditorTabs.none { it.relativePath == relativePath && !it.isReadOnly }) return
         uiState.update { st ->
             st.copy(
                 openEditorTabs = st.openEditorTabs.map { tab ->
@@ -391,19 +395,40 @@ internal class WorkspaceEditorController(
         }
     }
 
+    private suspend fun changeWorkspacePath(projectId: String, source: String, destination: String?) = editorWrites.withLock {
+        val from = SafePathValidator.normalizeRelativePath(source)
+        val to = destination?.let(SafePathValidator::normalizeRelativePath)
+        require(from.isNotEmpty() && to != "") { "Choose a file or folder." }
+        fun affected(path: String) = path == from || path.startsWith("$from/")
+        fun remap(path: String): String? = if (affected(path)) to?.plus(path.removePrefix(from)) else path
+        check(projectTabs(projectId).none { affected(it.relativePath) && it.isDirty }) {
+            "Save or discard edits in $from first."
+        }
+        val action = if (to == null) FileAction.Delete(from) else FileAction.Rename(from, to)
+        backend.performFileAction(projectId, action)
+        val tabs = projectTabs(projectId).mapNotNull { tab ->
+            val path = remap(tab.relativePath)
+            when {
+                path != null -> tab.copy(relativePath = path)
+                tab.isDirty -> tab.copy(conflictExternalRevision = "deleted")
+                else -> null
+            }
+        }
+        fun active(path: String?): String? = path?.let(::remap) ?: tabs.lastOrNull()?.relativePath
+        if (uiState.value.activeProject?.id == projectId) {
+            uiState.update { it.copy(openEditorTabs = tabs, activeEditorTabPath = active(it.activeEditorTabPath)) }
+        } else {
+            inactiveProjectEditors[projectId]?.let { inactiveProjectEditors[projectId] = ProjectEditor(tabs, active(it.activePath)) }
+        }
+        tabPersistence.savePaths(projectId, tabs.map { it.relativePath })
+        tabs.filter { it.isDirty }.forEach { persistEditorDraft(projectId, it) }
+    }
+
     fun renameWorkspaceFile(fromPath: String, toPath: String) {
         val proj = uiState.value.activeProject ?: return
         scope.launch {
             runCatching {
-                backend.performFileAction(proj.id, FileAction.Rename(fromPath, toPath))
-                updateEditorTabs(proj.id) { tabs ->
-                    tabs.map { if (it.relativePath == fromPath) it.copy(relativePath = toPath) else it }
-                }
-                uiState.update { st ->
-                    if (st.activeProject?.id == proj.id && st.activeEditorTabPath == fromPath) {
-                        st.copy(activeEditorTabPath = toPath)
-                    } else st
-                }
+                changeWorkspacePath(proj.id, fromPath, toPath)
                 refreshGitAndTree(proj.id)
                 postMessage("Renamed to '${toPath.substringAfterLast('/')}'.")
             }.onFailure { postMessage("Rename failed: ${it.message}") }
@@ -438,10 +463,7 @@ internal class WorkspaceEditorController(
         val proj = uiState.value.activeProject ?: return
         scope.launch {
             runCatching {
-                backend.performFileAction(proj.id, FileAction.Delete(relativePath))
-                if (uiState.value.activeProject?.id == proj.id) removeActiveTab(relativePath)
-                else updateEditorTabs(proj.id) { tabs -> tabs.filterNot { it.relativePath == relativePath } }
-                editorWrites.withLock { draftStore.clearDraft(proj.id, relativePath) }
+                changeWorkspacePath(proj.id, relativePath, null)
                 refreshGitAndTree(proj.id)
             }.onFailure { postMessage("Delete failed: ${it.message}") }
         }

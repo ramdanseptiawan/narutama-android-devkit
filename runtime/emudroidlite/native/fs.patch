@@ -1,0 +1,228 @@
+--- fs.rs
++++ fs.rs
+@@ -2,3 +2,3 @@
+ //! read in 32 KiB blocks; mapped files are filled in as they are looked at.
+-use super::*;
++use super::{read, wall_ms, SOURCES};
+ use tinydroid_core::vfs::*;
+@@ -11,3 +11,2 @@
+ fn pack() -> &'static mut Pack { unsafe { PACK.as_mut().unwrap() } }
+-fn read(src: u32, off: u64, b: &mut [u8]) -> usize { let k = unsafe { js_read(src, off as f64, b.as_mut_ptr(), b.len()) }; k.max(0) as usize }
+ impl Pack {
+@@ -40,22 +39,6 @@
+ }
+-fn fill_pack(f: u32, off: u64, p: *mut u8, n: usize) { pack().get(f, off, unsafe { std::slice::from_raw_parts_mut(p, n) }); }
+-fn fill_src(s: u32, off: u64, p: *mut u8, n: usize) { read(s, off, unsafe { std::slice::from_raw_parts_mut(p, n) }); }
+-/// Address space for a file; pages that are never written cost nothing.
+-fn region(n: usize) -> *mut u8 { unsafe { pages::take(n, false, true) } }
+-
+-/// Big files are kept by the page, on disk if the browser lets it.
+-struct Far;
+-impl Store for Far {
+-    fn create(&mut self) -> Option<u32> { let k = unsafe { js_store_new() }; if k < 0 { None } else { Some(k as u32) } }
+-    fn read(&mut self, id: u32, off: u64, b: &mut [u8]) -> usize { read(id, off, b) }
+-    fn write(&mut self, id: u32, off: u64, b: &[u8]) -> bool { unsafe { js_store_write(id, off as f64, b.as_ptr(), b.len()) >= 0 } }
+-    fn free(&mut self, id: u32) { unsafe { js_store_free(id) } }
+-    fn map(&mut self, id: u32, len: usize) -> Option<*mut u8> { let p = region(len); if p.is_null() { return None; } tinydroid_core::mem::add(p as usize, len, id, fill_src); Some(p) }
+-}
+ #[derive(Clone, Copy)]
+ enum H { Pack(u32), Src(u32, u64), Mem(u32) }
+-/// Memory that writes through to a file: address, length, open file, offset, checksum of what the file has.
+-struct Shared { a: usize, n: usize, h: u32, off: u64, sum: u64 }
+-fn sum(d: &[u8]) -> u64 { let (a, b, c) = unsafe { d.align_to::<u64>() }; let f = |h: u64, v: u64| (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23); let h = b.iter().fold(0xcbf2_9ce4_8422_2325, |h, v| f(h, *v)); a.iter().chain(c).fold(h, |h, v| f(h, *v as u64)) }
+-pub struct WebFs { shared: Vec<Shared>, sys: BTreeMap<String, u32>, dirs: std::collections::BTreeSet<String>, links: HashMap<String, String>, mem: MemFs, open: Vec<Option<H>>, bound: HashMap<String, (u32, u64)>, maps: BTreeMap<usize, usize>, seen: HashMap<(bool, u32), usize> }
++use crate::storage;
++pub struct WebFs { shared: storage::SharedFiles, sys: BTreeMap<String, u32>, dirs: std::collections::BTreeSet<String>, links: HashMap<String, String>, mem: MemFs, open: Vec<Option<H>>, bound: HashMap<String, (u32, u64)>, maps: BTreeMap<usize, usize>, seen: HashMap<(bool, u32), usize> }
+ impl WebFs {
+@@ -71,4 +54,3 @@
+         read(0, 16 + il as u64, &mut t);
+-        let mut f = WebFs { shared: vec![], sys: BTreeMap::new(), dirs: Default::default(), links: HashMap::new(), mem: MemFs::new(), open: vec![], bound: HashMap::new(), maps: BTreeMap::new(), seen: HashMap::new() };
+-        f.mem.store = Some(Box::new(Far));
++        let mut f = WebFs { shared: Default::default(), sys: BTreeMap::new(), dirs: Default::default(), links: HashMap::new(), mem: MemFs::new(), open: vec![], bound: HashMap::new(), maps: BTreeMap::new(), seen: HashMap::new() };
+         let mut files = vec![];
+@@ -87,6 +69,2 @@
+         unsafe { PACK = Some(Pack { files, table: t.chunks_exact(8).map(|c| (u(c, 0), u(c, 4))).collect(), data: 16 + il as u64 + t.len() as u64, last: vec![], clock: 0 }); }
+-        // what earlier runs left behind
+-        let mut meta = vec![0u8; unsafe { js_meta(std::ptr::null_mut()) } as usize];
+-        let ids = if meta.is_empty() { None } else { unsafe { js_meta(meta.as_mut_ptr()); } f.mem.restore(&meta) }.unwrap_or_default();
+-        unsafe { js_keep(ids.as_ptr(), ids.len()); }
+         for d in ["/data", "/data/data", "/data/app", "/data/local", "/data/local/tmp", "/data/misc", "/data/user", "/data/user/0", "/data/user_de", "/data/user_de/0", "/data/system", "/data/cache", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt"] { let _ = f.mem.mkdir(d); }
+@@ -94,3 +72,3 @@
+     }
+-    pub fn bind(&mut self, p: &str, src: u32) { self.bound.insert(p.into(), (src, unsafe { js_size(src) } as u64)); }
++    pub fn bind(&mut self, p: &str, src: u32) { self.bound.insert(p.into(), (src, SOURCES.get().unwrap()[src as usize].metadata().unwrap().len())); }
+     pub fn map_system(&mut self, p: &str) -> Option<&'static [u8]> { let h = self.open(p, 0, 0).ok()?; let n = self.fstat(h).ok()?.size as usize; let r = self.map(h, 0, n, false, true).ok()?; self.close(h); Some(unsafe { std::slice::from_raw_parts(r, n) }) }
+@@ -116,3 +94,3 @@
+         }
+-        self.mem.clock = unsafe { js_wall() } as i64;
++        self.mem.clock = wall_ms();
+         let k = self.mem.open(&p, flags, mode)?;
+@@ -121,4 +99,17 @@
+     fn close(&mut self, h: u32) { if let Ok(H::Mem(k)) = self.h(h) { self.mem.close(k); } if let Some(x) = self.open.get_mut(h as usize) { *x = None; } }
+-    fn read(&mut self, h: u32, off: u64, b: &mut [u8]) -> Result<usize, i32> { match self.h(h)? { H::Pack(i) => Ok(pack().get(i, off, b)), H::Src(s, n) => { let k = b.len().min(n.saturating_sub(off) as usize); Ok(read(s, off, &mut b[..k])) } H::Mem(k) => self.mem.read(k, off, b) } }
+-    fn write(&mut self, h: u32, off: u64, b: &[u8]) -> Result<usize, i32> { match self.h(h)? { H::Mem(k) => self.mem.write(k, off, b), _ => Err(EBADF) } }
++    fn read(&mut self, h: u32, off: u64, b: &mut [u8]) -> Result<usize, i32> { match self.h(h)? { H::Pack(i) => Ok(pack().get(i, off, b)), H::Src(s, n) => { let k = b.len().min(n.saturating_sub(off) as usize); Ok(read(s, off, &mut b[..k])) } H::Mem(k) => {
++            if let Some(file) = self.shared.file(&mut self.mem, k)? {
++                use std::os::unix::fs::FileExt;
++                return file.read_at(b, off).map_err(|e| e.raw_os_error().unwrap_or(5));
++            }
++            self.mem.read(k, off, b)
++        } } }
++    fn write(&mut self, h: u32, off: u64, b: &[u8]) -> Result<usize, i32> {
++        let H::Mem(k) = self.h(h)? else { return Err(EBADF) };
++        if let Some(file) = self.shared.file(&mut self.mem, k)? {
++            use std::os::unix::fs::FileExt;
++            file.write_all_at(b, off).map_err(|e| e.raw_os_error().unwrap_or(5))?;
++        }
++        self.mem.write(k, off, b)
++    }
+     fn fstat(&mut self, h: u32) -> Result<Stat, i32> { match self.h(h)? { H::Pack(i) => Ok(file(pack().files[i as usize].0, 1 << 32 | i as u64)), H::Src(s, n) => Ok(file(n, 2 << 32 | s as u64)), H::Mem(k) => self.mem.fstat(k) } }
+@@ -133,3 +124,9 @@
+     }
+-    fn truncate(&mut self, h: u32, len: u64) -> Result<(), i32> { match self.h(h)? { H::Mem(k) => self.mem.truncate(k, len), _ => Err(EBADF) } }
++    fn truncate(&mut self, h: u32, len: u64) -> Result<(), i32> {
++        let H::Mem(k) = self.h(h)? else { return Err(EBADF) };
++        if let Some(file) = self.shared.file(&mut self.mem, k)? {
++            file.set_len(len).map_err(|e| e.raw_os_error().unwrap_or(5))?;
++        }
++        self.mem.truncate(k, len)
++    }
+     fn list(&mut self, path: &str) -> Result<Vec<String>, i32> {
+@@ -147,71 +144,75 @@
+     fn set_mtime(&mut self, path: &str, ms: i64) -> Result<(), i32> { let p = self.resolve(path); if Self::ro(&p) { return Err(30); } self.mem.set_mtime(&p, ms) }
+-    fn sync(&mut self) { self.msync(0, usize::MAX); if let Some(d) = self.mem.checkpoint() { unsafe { js_commit(d.as_ptr(), d.len()); } } }
++    fn sync(&mut self) {}
+     fn rename(&mut self, a: &str, b: &str) -> Result<(), i32> { let (a, b) = (self.resolve(a), self.resolve(b)); if Self::ro(&a) || Self::ro(&b) { return Err(30); } self.mem.rename(&a, &b) }
+     fn map(&mut self, h: u32, off: u64, len: usize, write: bool, shared: bool) -> Result<*mut u8, i32> {
+-        let (src, fill): (u32, tinydroid_core::mem::Fill) = match self.h(h)? { H::Mem(k) => return self.mem.map(k, off, len, write, shared), H::Pack(i) => (i, fill_pack), H::Src(s, _) => (s, fill_src) };
+-        if write || off != 0 || len < 32768 {
+-            // small or odd: a plain copy
+-            let v = Box::leak(vec![0u8; len.max(1)].into_boxed_slice());
+-            self.read(h, off, v)?;
+-            return Ok(v.as_mut_ptr());
+-        }
+-        // the same file is mapped once, however often it is opened
++        let src = match self.h(h)? {
++            H::Mem(k) => return self.mem.map(k, off, len, write, shared),
++            H::Pack(i) => i,
++            H::Src(s, _) => s,
++        };
+         let key = (matches!(self.h(h)?, H::Pack(_)), src);
+-        if let Some(p) = self.seen.get(&key) { return Ok(*p as *mut u8); }
+-        let p = region(len);
+-        if p.is_null() { return Err(12); }
+-        tinydroid_core::mem::add(p as usize, len, src, fill);
+-        self.seen.insert(key, p as usize);
++        let cache = !write && off == 0 && len >= 32768 && self.fstat(h)?.size == len as u64;
++        if cache {
++            if let Some(p) = self.seen.get(&key) { return Ok(*p as *mut u8); }
++        }
++        let bytes = Box::leak(vec![0u8; len.max(1)].into_boxed_slice());
++        self.read(h, off, bytes)?;
++        if cache { self.seen.insert(key, bytes.as_ptr() as usize); }
++        Ok(bytes.as_mut_ptr())
++    }
++    fn unmap(&mut self, _p: *mut u8, _len: usize) {}
++    fn mmap(&mut self, addr: u64, len: usize, _prot: i32, flags: i32, h: Option<u32>, off: u64) -> Result<u64, i32> {
++        let page = 4096usize;
++        let len = len.checked_add(page - 1).ok_or(12)? & !(page - 1);
++        let fixed = flags & libc::MAP_FIXED != 0;
++        let address = if fixed {
++            let Some((&base, &size)) = self.maps.range(..= (addr as usize)).next_back() else { return Err(12) };
++            if addr == 0 || (addr as usize - base).saturating_add(len) > size { return Err(12); }
++            addr
++        } else { 0 };
++        let file = match h {
++            Some(id) if flags & libc::MAP_SHARED != 0 => match self.h(id)? {
++                H::Mem(k) => Some(self.shared.backing(&mut self.mem, k)?),
++                _ => None,
++            },
++            _ => None,
++        };
++        let copy = file.is_none();
++        // The guest uses 4 KiB ELF segments even on a 16 KiB host. A private
++        // fixed segment can occupy only part of an existing Android page.
++        let p = if fixed && copy {
++            unsafe { std::ptr::write_bytes(address as *mut u8, 0, len); }
++            address
++        } else {
++            storage::map(file, if copy { 0 } else { off }, address, len)?
++        };
++        if !fixed { self.maps.insert(p as usize, len); }
++        if let (Some(id), true) = (h, copy) {
++            let to = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, len) };
++            self.read(id, off, to)?;
++        }
+         Ok(p)
+     }
+-    fn unmap(&mut self, _p: *mut u8, _len: usize) {}
+-    fn mmap(&mut self, a: u64, n: usize, prot: i32, flags: i32, h: Option<u32>, off: u64) -> Result<u64, i32> {
+-        let n = (n + 4095) & !4095;
+-        let p = if flags & 0x10 != 0 { a as usize } else {
+-            let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align_unchecked(n, 4096)) } as usize;
+-            if p == 0 { return Err(12); }
+-            self.maps.insert(p, n);
+-            p
+-        };
+-        let d = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, n) };
+-        if flags & 0x10 != 0 { d.fill(0); }
+-        if let Some(h) = h {
+-            self.read(h, off, d)?;
+-            if let (H::Mem(k), true) = (self.h(h)?, flags & 1 != 0 && prot & 2 != 0) {
+-                // the length of the file bounds what is written back
+-                let len = (self.mem.fstat(k)?.size.saturating_sub(off) as usize).min(n);
+-                let h = self.mem.dup(k)?;
+-                self.shared.push(Shared { a: p, n: len, h, off, sum: sum(&d[..len]) });
+-            }
+-        }
++    fn munmap(&mut self, addr: u64, len: usize) {
++        let page = 4096usize;
++        let Some(len) = len.checked_add(page - 1).map(|n| n & !(page - 1)) else { return };
++        if self.maps.get(&(addr as usize)) == Some(&len) {
++            self.maps.remove(&(addr as usize));
++            unsafe { libc::munmap(addr as *mut _, len); }
++        }
++    }
++    fn mremap(&mut self, addr: u64, old: usize, len: usize, flags: i32) -> Result<u64, i32> {
++        let page = 4096usize;
++        let old = old.checked_add(page - 1).ok_or(12)? & !(page - 1);
++        let len = len.checked_add(page - 1).ok_or(12)? & !(page - 1);
++        if self.maps.get(&(addr as usize)) != Some(&old) { return Err(12); }
++        let p = unsafe { libc::syscall(libc::SYS_mremap, addr, old, len, flags & 1) as *mut libc::c_void };
++        if p == libc::MAP_FAILED { return Err(12); }
++        self.maps.remove(&(addr as usize));
++        self.maps.insert(p as usize, len);
+         Ok(p as u64)
+     }
+-    fn msync(&mut self, a: u64, n: usize) {
+-        let (a, e) = (a as usize, (a as usize).saturating_add(n));
+-        for s in self.shared.iter_mut().filter(|s| s.a < e && s.a + s.n > a) {
+-            let d = unsafe { std::slice::from_raw_parts(s.a as *const u8, s.n) };
+-            let k = sum(d);
+-            if k != s.sum { s.sum = k; self.mem.clock = unsafe { js_wall() } as i64; let _ = self.mem.write(s.h, s.off, d); }
+-        }
+-    }
+-    fn munmap(&mut self, a: u64, n: usize) { self.msync(a, n); let gone: Vec<usize> = (0..self.shared.len()).rev().filter(|i| { let s = &self.shared[*i]; s.a >= a as usize && s.a < a as usize + n }).collect(); for i in gone { let s = self.shared.swap_remove(i); self.mem.close(s.h); } let n = (n + 4095) & !4095; if self.maps.get(&(a as usize)) == Some(&n) { self.maps.remove(&(a as usize)); unsafe { std::alloc::dealloc(a as usize as *mut u8, std::alloc::Layout::from_size_align_unchecked(n, 4096)); } } }
+-    fn mremap(&mut self, a: u64, o: usize, n: usize, f: i32) -> Result<u64, i32> {
+-        let (o, n) = ((o + 4095) & !4095, (n + 4095) & !4095);
+-        if n <= o { return Ok(a); }
+-        if f & 1 == 0 { return Err(12); }
+-        let p = self.mmap(0, n, 3, 0x22, None, 0)?;
+-        unsafe { std::ptr::copy_nonoverlapping(a as usize as *const u8, p as usize as *mut u8, o); }
+-        // a shared mapping moves with its file
+-        self.msync(a, o);
+-        if let Some(i) = self.shared.iter().position(|s| s.a == a as usize) {
+-            let (h, off) = (self.shared[i].h, self.shared[i].off);
+-            let len = (self.mem.fstat(h)?.size.saturating_sub(off) as usize).min(n);
+-            let d = unsafe { std::slice::from_raw_parts_mut(p as usize as *mut u8, n) };
+-            if len > o { self.mem.read(h, off + o as u64, &mut d[o..len])?; }
+-            self.shared[i] = Shared { a: p as usize, n: len, h, off, sum: sum(&d[..len]) };
+-        }
+-        self.munmap(a, o);
+-        Ok(p)
+-    }
+-    fn mapped(&mut self, a: u64, n: usize) -> bool { a >= 4096 && a + n as u64 <= core::arch::wasm32::memory_size(0) as u64 * 65536 }
++    fn mapped(&mut self, a: u64, n: usize) -> bool {
++        super::mapped(a, n)
++    }
+     /// Fresh memory is zero already; looking at it does not make it resident.

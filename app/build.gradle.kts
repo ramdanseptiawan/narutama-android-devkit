@@ -72,7 +72,29 @@ android {
     }
 
     androidResources.noCompress.add("zip")
+    val emulatorPreview = providers.gradleProperty("narutamaEmuDroidLite").orNull
+        ?: localProps.getProperty("narutamaEmuDroidLite")
+    if (emulatorPreview == "true") {
+        val runtime = rootProject.file("build/emudroidlite-assets")
+        check(runtime.resolve("emudroidlite/emudroid.wasm").isFile) {
+            "Run runtime/emudroidlite/prepare.sh before enabling EmuDroid Lite."
+        }
+        sourceSets.named("debug") {
+            assets.directories.add(runtime.path)
+            assets.directories.add(rootProject.file("runtime/emudroidlite/assets").path)
+            val nativePreview = providers.gradleProperty("narutamaEmuDroidNative").orNull
+                ?: localProps.getProperty("narutamaEmuDroidNative")
+            if (nativePreview == "true") {
+                val libs = rootProject.file("build/emudroid-native/libs")
+                check(libs.resolve("arm64-v8a/libemudroid_preview.so").isFile) {
+                    "Run runtime/emudroidlite/native/compile.sh before enabling native previews."
+                }
+                jniLibs.directories.add(libs.path)
+            }
+        }
+    }
     sourceSets.named("main") {
+        assets.directories.add(layout.buildDirectory.dir("generated/runtime-assets").get().asFile.path)
         assets.directories.add(embeddedPayload.resolve("assets").path)
         jniLibs.directories.add(embeddedPayload.resolve("jniLibs").path)
     }

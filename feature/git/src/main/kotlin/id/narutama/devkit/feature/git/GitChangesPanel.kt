@@ -595,6 +595,7 @@ fun GitChangesPanel(
                                         ) { Text("Theirs", style = MaterialTheme.typography.labelSmall, color = forge.cyanFocus) }
                                     }
                                     IconButton(
+                                        enabled = change.changeType != GitChangeType.UNTRACKED && !change.staged,
                                         onClick = { discardTarget = change.relativePath },
                                         modifier = Modifier.size(32.dp)
                                     ) {

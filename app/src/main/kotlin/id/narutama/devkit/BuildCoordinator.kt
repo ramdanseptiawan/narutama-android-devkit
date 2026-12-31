@@ -177,13 +177,14 @@ internal class BuildCoordinator(private val context: Context, private val contai
             onStarted(next.project.displayName)
             try {
                 val settings = container.preferencesRepository.preferencesFlow.first()
-                val ram = container.telemetryReader.readDeviceTelemetry().availableRamMiB
-                val thermalThrottled = container.telemetryReader.isThermalThrottled()
-                val baseOptions = settings.buildOptions(ram, next.offline)
-                val governedOptions = if (thermalThrottled && baseOptions.workers > 1) {
-                    mutableState.update { it.copy(message = "Thermal governor active: capping Gradle to 1 worker.") }
-                    baseOptions.copy(workers = 1)
-                } else baseOptions
+                val device = container.telemetryReader.readDeviceTelemetry()
+                val (governedOptions, reason) = settings.buildOptions(device.availableRamMiB, next.offline)
+                    .forDevice(device, container.telemetryReader.isThermalThrottled())
+                if (reason != null) {
+                    mutableState.update {
+                        it.copy(message = "$reason. Using one worker, ${governedOptions.maxHeapMiB} MiB heap and no persistent daemon.")
+                    }
+                }
                 val target = next.target
                 val debugTask = next.task == BuildTask.ASSEMBLE_DEBUG || next.task == BuildTask.TEST_DEBUG_UNIT_TEST
                 val request = BuildRequest(

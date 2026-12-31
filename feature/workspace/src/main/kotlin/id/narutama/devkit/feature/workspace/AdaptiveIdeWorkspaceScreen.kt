@@ -1,10 +1,9 @@
 package id.narutama.devkit.feature.workspace
 
+import id.narutama.devkit.core.designsystem.ProjectTrustDialog
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,23 +20,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,10 +48,7 @@ import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
@@ -72,15 +58,11 @@ import androidx.compose.ui.unit.dp
 import id.narutama.devkit.core.common.BuildLogLocation
 import id.narutama.devkit.core.designsystem.AdjustableHorizontalSplitPane
 import id.narutama.devkit.core.designsystem.LocalForgeColors
-import id.narutama.devkit.core.designsystem.copyPlainText
 import id.narutama.devkit.core.designsystem.LocalHapticsEnabled
 import id.narutama.devkit.core.designsystem.NarutamaIcons
 import id.narutama.devkit.core.designsystem.NarutamaMonoFont
 import id.narutama.devkit.core.designsystem.StatusPill
 import id.narutama.devkit.core.designsystem.TrustBadge
-import id.narutama.devkit.core.editor.NarutamaCodeEditor
-import id.narutama.devkit.core.editor.VisualPreviewInspectorPane
-import id.narutama.devkit.core.editor.VisualPreviewKind
 import id.narutama.devkit.core.preferences.DevKitThemeMode
 import id.narutama.devkit.core.model.AgentId
 import id.narutama.devkit.core.model.Artifact
@@ -213,6 +195,7 @@ fun AdaptiveIdeWorkspaceScreen(
     onConnectWirelessAdb: (Int?) -> Unit = {},
     onDisconnectWirelessAdb: () -> Unit = {},
     onRunArtifactViaAdb: (Artifact) -> Unit = {},
+    onPreviewApk: ((Artifact) -> Unit)? = null,
     requestedTab: WorkspacePhoneTab? = null,
     onRequestedTabConsumed: () -> Unit = {},
     onGoToProjects: () -> Unit = {},
@@ -673,6 +656,7 @@ fun AdaptiveIdeWorkspaceScreen(
                 onConnectWirelessAdb = onConnectWirelessAdb,
                 onDisconnectWirelessAdb = onDisconnectWirelessAdb,
                 onRunArtifactViaAdb = onRunArtifactViaAdb,
+                onPreviewApk = onPreviewApk,
                 buildPhaseProgress = buildPhaseProgress,
                 projectFiles = projectPaths,
                 onOpenSource = { location ->
@@ -748,6 +732,10 @@ fun AdaptiveIdeWorkspaceScreen(
     }
     val currentBranch = gitBranches?.current ?: gitStatus?.branch ?: project.gitBranch
     val isTrusted = project.trustState == TrustState.TRUSTED_EXECUTION
+    var reviewTrust by remember(project.id, project.trustState) { mutableStateOf(false) }
+    if (reviewTrust && !isTrusted) {
+        ProjectTrustDialog(project, onDismiss = { reviewTrust = false }) { onGrantProjectTrust() }
+    }
     val isBuildRunning = activeJob != null && !activeJob.status.isTerminal
     val isBuildFailed = activeJob?.status == JobStatus.FAILED || activeJob?.status == JobStatus.INTERRUPTED
 
@@ -808,7 +796,7 @@ fun AdaptiveIdeWorkspaceScreen(
                                 TrustBadge(trustState = project.trustState)
                             } else {
                                 FilledTonalButton(
-                                    onClick = onGrantProjectTrust,
+                                    onClick = { reviewTrust = true },
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.filledTonalButtonColors(
                                         containerColor = forge.amberBg,
@@ -976,7 +964,7 @@ fun AdaptiveIdeWorkspaceScreen(
                         ) {
                             if (!isTrusted) {
                                 Surface(
-                                    onClick = onGrantProjectTrust,
+                                    onClick = { reviewTrust = true },
                                     shape = RoundedCornerShape(8.dp),
                                     color = forge.amberBg,
                                     border = BorderStroke(1.dp, forge.amberWarning.copy(alpha = 0.5f)),
@@ -1061,7 +1049,7 @@ fun AdaptiveIdeWorkspaceScreen(
                         fontSizeSp = editorFontSizeSp,
                         tabSpaces = editorTabSpaces,
                         wordWrap = editorWordWrap,
-                        isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                        isProjectReadOnly = !isTrusted,
                         onSelectTab = openWorkspaceFile,
                         onCloseTab = onCloseTab,
                         onContentChange = { path, text -> onEditTabContent(path, text) },
@@ -1277,7 +1265,7 @@ fun AdaptiveIdeWorkspaceScreen(
                                             fontSizeSp = editorFontSizeSp,
                                             tabSpaces = editorTabSpaces,
                                             wordWrap = editorWordWrap,
-                                            isProjectReadOnly = project.trustState == TrustState.REVOKED,
+                                            isProjectReadOnly = !isTrusted,
                                             onSelectTab = openWorkspaceFile,
                                             onCloseTab = onCloseTab,
                                             onContentChange = onEditTabContent,
@@ -1673,528 +1661,6 @@ fun AdaptiveIdeWorkspaceScreen(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun WorkspaceFileTreePane(
-    files: List<FileEntry>,
-    selectedPath: String?,
-    modifier: Modifier = Modifier,
-    gitChangesByPath: Map<String, String> = emptyMap(),
-    onSelectFile: (String) -> Unit,
-    onNewFileClick: () -> Unit,
-    onNewFolderClick: () -> Unit,
-    onRenameFile: (String, String) -> Unit,
-    onDeleteFile: (String) -> Unit,
-    onRefreshTree: () -> Unit
-) {
-    val forge = LocalForgeColors.current
-    val clipboard = LocalClipboard.current.nativeClipboard
-    var collapsedDirs by remember { mutableStateOf(setOf<String>()) }
-    var deleteConfirmTarget by remember { mutableStateOf<FileEntry?>(null) }
-    var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
-    var renameInput by remember { mutableStateOf("") }
-    var contextMenuPath by remember { mutableStateOf<String?>(null) }
-
-    deleteConfirmTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deleteConfirmTarget = null },
-            title = { Text("Delete '${target.name}'?") },
-            text = {
-                Text(
-                    if (target.isDirectory) "This will permanently delete folder '${target.relativePath}' and all files inside it."
-                    else "This will permanently delete '${target.relativePath}' from the workspace."
-                )
-            },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = forge.coralError),
-                    onClick = {
-                        onDeleteFile(target.relativePath)
-                        deleteConfirmTarget = null
-                    }
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { deleteConfirmTarget = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    renameTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text("Rename '${target.name}'") },
-            text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    label = { Text("New relative path") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = renameInput.isNotBlank() && renameInput.trim() != target.relativePath,
-                    onClick = {
-                        onRenameFile(target.relativePath, renameInput.trim())
-                        renameTarget = null
-                    }
-                ) { Text("Rename") }
-            },
-            dismissButton = {
-                OutlinedButton(onClick = { renameTarget = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    val visibleEntries = remember(files, collapsedDirs) {
-        if (collapsedDirs.isEmpty()) files
-        else files.filter { entry ->
-            collapsedDirs.none { dir -> entry.relativePath.startsWith("$dir/") }
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .background(forge.panelBg)
-            .padding(8.dp)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("PROJECT FILES", style = MaterialTheme.typography.labelMedium, color = forge.mutedText)
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = onNewFileClick, modifier = Modifier.size(28.dp)) {
-                    Icon(NarutamaIcons.FileNew, contentDescription = "Create new file", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onNewFolderClick, modifier = Modifier.size(28.dp)) {
-                    Icon(NarutamaIcons.FolderNew, contentDescription = "Create new folder", modifier = Modifier.size(16.dp))
-                }
-                IconButton(onClick = onRefreshTree, modifier = Modifier.size(28.dp)) {
-                    Icon(NarutamaIcons.Refresh, contentDescription = "Refresh file tree", modifier = Modifier.size(15.dp))
-                }
-            }
-        }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            items(visibleEntries, key = { it.relativePath }) { entry ->
-                val depth = entry.relativePath.count { it == '/' }
-                val isSelected = entry.relativePath == selectedPath
-                val isCollapsed = entry.isDirectory && entry.relativePath in collapsedDirs
-                Box(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(
-                                if (isSelected) forge.cyanBg else androidx.compose.ui.graphics.Color.Transparent,
-                                RoundedCornerShape(6.dp)
-                            )
-                            .pointerInput(entry.relativePath) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        if (event.buttons.isSecondaryPressed) {
-                                            contextMenuPath = entry.relativePath
-                                        }
-                                    }
-                                }
-                            }
-                            .combinedClickable(
-                                onClick = {
-                                    if (entry.isDirectory) {
-                                        collapsedDirs = if (isCollapsed) collapsedDirs - entry.relativePath else collapsedDirs + entry.relativePath
-                                    } else {
-                                        onSelectFile(entry.relativePath)
-                                    }
-                                },
-                                onLongClick = { contextMenuPath = entry.relativePath }
-                            )
-                            .padding(start = (depth * 10 + 6).dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (entry.isDirectory) {
-                            Icon(
-                                imageVector = if (isCollapsed) NarutamaIcons.ChevronRight else NarutamaIcons.ChevronDown,
-                                contentDescription = if (isCollapsed) "Expand ${entry.name}" else "Collapse ${entry.name}",
-                                tint = forge.mutedText,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                        Icon(
-                            imageVector = if (entry.isDirectory) NarutamaIcons.Folder else NarutamaIcons.FileCode,
-                            contentDescription = null,
-                            tint = if (entry.isDirectory) forge.amberWarning else forge.cyanFocus,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = entry.name,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = NarutamaMonoFont),
-                            color = if (isSelected) forge.cyanFocus else MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        val gitBadge = gitChangesByPath[entry.relativePath]
-                        if (gitBadge != null) {
-                            Text(
-                                text = gitBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (gitBadge == "A") forge.emeraldVerified else forge.amberWarning,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                renameInput = entry.relativePath
-                                renameTarget = entry
-                            },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                NarutamaIcons.Edit,
-                                contentDescription = "Rename ${entry.name}",
-                                tint = forge.mutedText,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
-                        IconButton(
-                            onClick = { deleteConfirmTarget = entry },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                NarutamaIcons.Trash,
-                                contentDescription = "Delete ${entry.name}",
-                                tint = forge.mutedText,
-                                modifier = Modifier.size(13.dp)
-                            )
-                        }
-                    }
-
-                    DropdownMenu(
-                        expanded = contextMenuPath == entry.relativePath,
-                        onDismissRequest = { contextMenuPath = null }
-                    ) {
-                        if (!entry.isDirectory) {
-                            DropdownMenuItem(
-                                text = { Text("Open in Editor") },
-                                onClick = {
-                                    contextMenuPath = null
-                                    onSelectFile(entry.relativePath)
-                                }
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("Copy Relative Path") },
-                            onClick = {
-                                contextMenuPath = null
-                                clipboard.copyPlainText(entry.relativePath)
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Rename…") },
-                            onClick = {
-                                contextMenuPath = null
-                                renameInput = entry.relativePath
-                                renameTarget = entry
-                            }
-                        )
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("Delete", color = forge.coralError) },
-                            onClick = {
-                                contextMenuPath = null
-                                deleteConfirmTarget = entry
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun EditorTabsAndSurface(
-    openTabs: List<OpenEditorTab>,
-    activeTab: OpenEditorTab?,
-    showBreadcrumbs: Boolean = false,
-    fontSizeSp: Int,
-    tabSpaces: Int,
-    wordWrap: Boolean,
-    isProjectReadOnly: Boolean,
-    onSelectTab: (String) -> Unit,
-    onCloseTab: (String) -> Unit,
-    onContentChange: (String, String) -> Unit,
-    onSaveClick: () -> Unit,
-    onReloadFromDisk: (String) -> Unit,
-    onReviewDisk: (String) -> Unit,
-    sourceJump: BuildLogLocation?,
-    onSourceJumpHandled: () -> Unit,
-    gitDiffPatch: String? = null
-) {
-    val forge = LocalForgeColors.current
-    val clipboard = LocalClipboard.current.nativeClipboard
-    var tabContextMenuPath by remember { mutableStateOf<String?>(null) }
-    Column(modifier = Modifier.fillMaxSize()) {
-        if (openTabs.isNotEmpty()) {
-            Surface(
-                color = forge.panelBg,
-                border = BorderStroke(1.dp, forge.hairlineBorder)
-            ) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(openTabs, key = { it.relativePath }) { tab ->
-                        val isActive = tab.relativePath == activeTab?.relativePath
-                        val shortName = tab.relativePath.substringAfterLast('/')
-                        Box {
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = if (isActive) forge.cyanBg else forge.elevatedCardBg,
-                                border = BorderStroke(1.dp, if (isActive) forge.cyanFocus else forge.hairlineBorder),
-                                modifier = Modifier
-                                    .pointerInput(tab.relativePath) {
-                                        awaitPointerEventScope {
-                                            while (true) {
-                                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                                if (event.buttons.isSecondaryPressed) {
-                                                    tabContextMenuPath = tab.relativePath
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .combinedClickable(
-                                        onClick = { onSelectTab(tab.relativePath) },
-                                        onLongClick = { tabContextMenuPath = tab.relativePath }
-                                    )
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = if (tab.isDirty) "● $shortName" else shortName,
-                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = NarutamaMonoFont),
-                                        color = if (tab.isDirty) forge.amberWarning
-                                        else if (isActive) forge.cyanFocus
-                                        else MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Spacer(Modifier.width(6.dp))
-                                    Icon(
-                                        NarutamaIcons.Close,
-                                        contentDescription = "Close $shortName",
-                                        modifier = Modifier
-                                            .size(13.dp)
-                                            .clickable { onCloseTab(tab.relativePath) },
-                                        tint = forge.mutedText
-                                    )
-                                }
-                            }
-                            DropdownMenu(
-                                expanded = tabContextMenuPath == tab.relativePath,
-                                onDismissRequest = { tabContextMenuPath = null }
-                            ) {
-                                if (isActive && tab.isDirty) {
-                                    DropdownMenuItem(
-                                        text = { Text("Save") },
-                                        onClick = {
-                                            tabContextMenuPath = null
-                                            onSaveClick()
-                                        }
-                                    )
-                                }
-                                DropdownMenuItem(
-                                    text = { Text("Copy Relative Path") },
-                                    onClick = {
-                                        tabContextMenuPath = null
-                                        clipboard.copyPlainText(tab.relativePath)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Close Tab") },
-                                    onClick = {
-                                        tabContextMenuPath = null
-                                        onCloseTab(tab.relativePath)
-                                    }
-                                )
-                                if (openTabs.size > 1) {
-                                    DropdownMenuItem(
-                                        text = { Text("Close Other Tabs") },
-                                        onClick = {
-                                            tabContextMenuPath = null
-                                            openTabs.filter { it.relativePath != tab.relativePath }
-                                                .forEach { onCloseTab(it.relativePath) }
-                                        }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Close All Tabs") },
-                                        onClick = {
-                                            tabContextMenuPath = null
-                                            openTabs.forEach { onCloseTab(it.relativePath) }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (showBreadcrumbs && activeTab != null) {
-            Surface(
-                color = forge.codeGutterBg,
-                border = BorderStroke(1.dp, forge.hairlineBorder),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = activeTab.relativePath.replace("/", " > "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = forge.mutedText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = "$tabSpaces spaces · UTF-8",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = forge.mutedText.copy(alpha = 0.75f)
-                    )
-                }
-            }
-        }
-
-        if (activeTab == null) {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Open a file from the Project Tree or press Ctrl+K.", color = forge.mutedText)
-            }
-        } else {
-            val previewKind = remember(activeTab.relativePath, activeTab.content) {
-                VisualPreviewKind.detect(activeTab.relativePath, activeTab.content)
-            }
-            var previewMode by remember(activeTab.relativePath) { mutableStateOf("CODE") }
-            var previewJumpLine by remember(activeTab.relativePath) { mutableStateOf<Int?>(null) }
-
-            if (previewKind != VisualPreviewKind.NONE) {
-                Surface(
-                    color = forge.codeGutterBg,
-                    border = BorderStroke(1.dp, forge.hairlineBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "${previewKind.label} Inspector",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = forge.cyanFocus
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("CODE" to "Code", "SPLIT" to "Split", "PREVIEW" to "Preview").forEach { (id, label) ->
-                                val selected = previewMode == id
-                                Surface(
-                                    onClick = { previewMode = id },
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = if (selected) forge.cyanBg else forge.elevatedCardBg,
-                                    border = BorderStroke(1.dp, if (selected) forge.cyanFocus else forge.hairlineBorder)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (selected) forge.cyanFocus else forge.mutedText,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            val effectiveJumpLine = previewJumpLine ?: sourceJump?.line
-            val codePane: @Composable (Modifier) -> Unit = { mod ->
-                NarutamaCodeEditor(
-                    relativePath = activeTab.relativePath,
-                    content = activeTab.content,
-                    isDirty = activeTab.isDirty,
-                    isReadOnly = activeTab.isReadOnly || isProjectReadOnly,
-                    conflictExternalRevision = activeTab.conflictExternalRevision,
-                    fontSizeSp = fontSizeSp,
-                    tabSpaces = tabSpaces,
-                    wordWrap = wordWrap,
-                    onContentChange = { next -> onContentChange(activeTab.relativePath, next) },
-                    onSaveClick = onSaveClick,
-                    onReloadFromDisk = { onReloadFromDisk(activeTab.relativePath) },
-                    onReviewDisk = { onReviewDisk(activeTab.relativePath) },
-                    jumpToLine = effectiveJumpLine,
-                    jumpToColumn = sourceJump?.column ?: 1,
-                    onJumpHandled = {
-                        previewJumpLine = null
-                        onSourceJumpHandled()
-                    },
-                    gitDiffPatch = gitDiffPatch,
-                    modifier = mod
-                )
-            }
-
-            when {
-                previewKind != VisualPreviewKind.NONE && previewMode == "PREVIEW" -> {
-                    VisualPreviewInspectorPane(
-                        relativePath = activeTab.relativePath,
-                        content = activeTab.content,
-                        onJumpToLine = { line ->
-                            previewJumpLine = line
-                            previewMode = "CODE"
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-                previewKind != VisualPreviewKind.NONE && previewMode == "SPLIT" -> {
-                    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        codePane(Modifier.weight(0.55f).fillMaxHeight())
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .fillMaxHeight()
-                                .background(forge.hairlineBorder)
-                        )
-                        VisualPreviewInspectorPane(
-                            relativePath = activeTab.relativePath,
-                            content = activeTab.content,
-                            onJumpToLine = { line -> previewJumpLine = line },
-                            modifier = Modifier.weight(0.45f).fillMaxHeight()
-                        )
-                    }
-                }
-                else -> codePane(Modifier.weight(1f))
             }
         }
     }

@@ -15,6 +15,9 @@ abstract class VerifyEmbeddedRuntimePayloadTask : DefaultTask() {
     @get:Input
     abstract val payloadDirectoryPath: Property<String>
 
+    @get:Input
+    abstract val metadataPath: Property<String>
+
     @TaskAction
     fun execute() {
         val payload = File(payloadDirectoryPath.get())
@@ -36,15 +39,40 @@ abstract class VerifyEmbeddedRuntimePayloadTask : DefaultTask() {
         check(missing.isEmpty()) {
             "ARM64 runtime is incomplete: ${missing.joinToString { it.relativeTo(payload).invariantSeparatorsPath }}."
         }
-        val unmapped = mappings.readLines().mapNotNull { line ->
-            line.split('\t').getOrNull(2)?.takeUnless { native.resolve(it).isFile }
-        }.distinct()
-        check(unmapped.isEmpty()) { "ARM64 runtime is missing native files: ${unmapped.joinToString()}." }
+        check(assets.resolve("version").readText().trim().matches(Regex("[a-fA-F0-9]{64}"))) {
+            "Invalid embedded runtime version."
+        }
+        val seen = mutableSetOf(".ready")
+        fun validatePath(name: String) {
+            check('\\' !in name && name.split('/').none { it.isBlank() || it == "." || it == ".." } && seen.add(name)) {
+                "Invalid or duplicate runtime path: $name"
+            }
+        }
+        var unpacked = 0L
+        mappings.forEachLine { line ->
+            if (line.isBlank()) return@forEachLine
+            val fields = line.split('\t')
+            check(fields.size == 3 && fields[0] in setOf("file", "exec")) { "Invalid native mapping: $line" }
+            val (kind, destination, library) = fields
+            validatePath(destination)
+            check(library.matches(Regex("lib[A-Za-z0-9_.+-]+[.]so")) && native.resolve(library).isFile) {
+                "Missing or invalid native library: $library"
+            }
+            if (kind == "file") unpacked += native.resolve(library).length()
+        }
         ZipFile(archive).use { zip ->
+            zip.entries().asSequence().forEach { entry ->
+                validatePath(entry.name.removeSuffix("/"))
+                check(entry.size >= 0)
+                unpacked = Math.addExact(unpacked, entry.size)
+            }
             val required = listOf("jdk/release", "sdk/platforms/android-36/android.jar")
             val absent = required.filter { zip.getEntry(it)?.isDirectory != false }
             check(absent.isEmpty()) { "ARM64 runtime archive is missing: ${absent.joinToString()}." }
         }
+        val metadata = File(metadataPath.get())
+        metadata.parentFile.mkdirs()
+        metadata.writeText(unpacked.toString())
     }
 }
 
@@ -64,6 +92,7 @@ class NarutamaEmbeddedPayloadPlugin : Plugin<Project> {
         val verifyTask = tasks.register<VerifyEmbeddedRuntimePayloadTask>("verifyEmbeddedRuntimePayload") {
             description = "Checks the pure-Kotlin ARM64 runtime payload used by the installable Narutama APK."
             payloadDirectoryPath.set(embeddedPayload.absolutePath)
+            metadataPath.set(layout.buildDirectory.file("generated/runtime-assets/runtime-bytes").map { it.asFile.path })
         }
 
         val dependentTasks = setOf(

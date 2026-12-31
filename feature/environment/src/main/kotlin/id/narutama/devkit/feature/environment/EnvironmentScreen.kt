@@ -57,7 +57,7 @@ fun EnvironmentScreen(
     phantomProcessStatus: String? = null,
     phantomProcessDetail: String? = null,
     companionPacks: List<CompanionPackInspection> = emptyList(),
-    onOpenDeveloperOptions: () -> Unit = {},
+    onEnableLowResourceMode: () -> Unit = {},
     contentPadding: PaddingValues = PaddingValues(16.dp),
     onRunDoctor: () -> Unit,
     onInstallOrRepairComponent: (String) -> Unit,
@@ -127,10 +127,10 @@ fun EnvironmentScreen(
                     if (phantomProcessAtRisk) {
                         Spacer(Modifier.height(8.dp))
                         FilledTonalButton(
-                            onClick = onOpenDeveloperOptions,
+                            onClick = onEnableLowResourceMode,
                             shape = RoundedCornerShape(8.dp)
                         ) {
-                            Text("Open Developer Options -> Disable child process restrictions")
+                            Text("Use low resource mode")
                         }
                     }
                 }

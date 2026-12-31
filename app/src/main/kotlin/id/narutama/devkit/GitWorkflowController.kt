@@ -20,7 +20,6 @@ internal class GitWorkflowController(
     private val uiState: MutableStateFlow<DevKitUiState>,
     private val editorWrites: Mutex,
     private val postMessage: (String) -> Unit,
-    private val reloadTabFromDisk: (String) -> Unit,
     private val refreshTabsAfterCheckout: suspend (String) -> Unit,
     private val generateEd25519SshKey: suspend () -> String
 ) {
@@ -139,9 +138,7 @@ internal class GitWorkflowController(
         val proj = uiState.value.activeProject ?: return
         scope.launch {
             runCatching {
-                backend.gitResolveConflict(proj.id, relativePath, keepOurs)
-                reloadTabFromDisk(relativePath)
-                refreshGitAndTree(proj.id)
+                changeTrackedFile(proj.id, relativePath) { backend.gitResolveConflict(proj.id, relativePath, keepOurs) }
                 postMessage("Resolved ${relativePath.substringAfterLast('/')} (${if (keepOurs) "ours" else "theirs"}).")
             }.onFailure { postMessage("Conflict resolve failed: ${it.message}") }
         }
@@ -179,13 +176,24 @@ internal class GitWorkflowController(
         }
     }
 
+    private suspend fun changeTrackedFile(projectId: String, path: String, change: suspend () -> Unit) {
+        editorWrites.withLock {
+            val state = uiState.value
+            check(state.activeProject?.id == projectId) { "Project changed." }
+            check(state.openEditorTabs.none { it.relativePath == path && it.isDirty }) {
+                "Save or discard your editor draft first."
+            }
+            change()
+        }
+        refreshGitAndTree(projectId)
+        refreshTabsAfterCheckout(projectId)
+    }
+
     fun discardGitFile(relativePath: String) {
         val proj = uiState.value.activeProject ?: return
         scope.launch {
             runCatching {
-                backend.gitDiscardFile(proj.id, relativePath)
-                reloadTabFromDisk(relativePath)
-                refreshGitAndTree(proj.id)
+                changeTrackedFile(proj.id, relativePath) { backend.gitDiscardFile(proj.id, relativePath) }
                 postMessage("Discarded changes in ${relativePath.substringAfterLast('/')}.")
             }.onFailure { postMessage("Discard failed: ${it.message}") }
         }

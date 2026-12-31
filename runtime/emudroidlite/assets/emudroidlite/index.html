@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'unsafe-inline'">
+<title>Narutama Preview</title>
+<style>
+* { box-sizing:border-box }
+body { background:#10141b; color:#e5edf7; font:14px system-ui; margin:0; height:100vh; display:flex; flex-direction:column }
+header,footer { display:flex; align-items:center; justify-content:space-between; padding:6px 12px; gap:8px }
+strong { color:#81e9bc }
+main { flex:1; min-height:0; display:grid; place-items:center; background:#050709 }
+canvas { width:min(100vw,calc((100vh - 112px)*9/16)); aspect-ratio:9/16; touch-action:none }
+canvas.wide { width:min(100vw,calc((100vh - 112px)*16/9)); aspect-ratio:16/9 }
+button { border:0; border-radius:8px; background:#263241; color:inherit; font:inherit; min-height:44px; padding:0 14px }
+output { overflow-wrap:anywhere; max-height:44px; overflow:auto }
+input { position:fixed; left:0; bottom:0; width:1px; opacity:0 }
+</style>
+<header><strong>EmuDroid Lite · API 30</strong><button id="restart">Restart</button></header>
+<main><canvas width="720" height="1280"></canvas></main>
+<footer><button id="back">Back</button><output>Starting preview…</output><button id="keyboard">Keyboard</button></footer>
+<input aria-label="Guest keyboard" autocomplete="off" autocapitalize="off">
+<script src="preview.js"></script>
+</html>

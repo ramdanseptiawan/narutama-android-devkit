@@ -130,6 +130,7 @@ fun BuildCenterPanel(
     onConnectWirelessAdb: (port: Int?) -> Unit = {},
     onDisconnectWirelessAdb: () -> Unit = {},
     onRunArtifactViaAdb: (Artifact) -> Unit = {},
+    onPreviewApk: ((Artifact) -> Unit)? = null,
     buildPhaseProgress: BuildPhaseProgress? = null,
     projectFiles: Set<String>,
     onOpenSource: (BuildLogLocation) -> Unit
@@ -816,6 +817,11 @@ fun BuildCenterPanel(
                                 Icon(NarutamaIcons.InstallApk, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(5.dp))
                                 Text("Install APK")
+                            }
+                            if (onPreviewApk != null) {
+                                OutlinedButton(onClick = { onPreviewApk(latest) }) {
+                                    Text("Preview in Emulator")
+                                }
                             }
                         }
                         OutlinedButton(

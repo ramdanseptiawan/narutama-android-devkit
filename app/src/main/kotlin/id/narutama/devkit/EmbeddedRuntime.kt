@@ -1,5 +1,6 @@
 package id.narutama.devkit
 
+import id.narutama.devkit.core.common.deleteTreeWithoutFollowingLinks
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -208,9 +209,12 @@ internal class EmbeddedRuntime(private val context: Context) {
         val toolchainParent = File(context.filesDir, "embedded-toolchain").apply { mkdirs() }.canonicalFile
         val root = File(toolchainParent, version)
         val ready = root.resolve(".ready")
-        if (!ready.isFile) {
-            val payloadBytes = runCatching { assets.openFd("narutama-embedded/payload.zip").use { it.length } }.getOrDefault(0L)
-            val estimatedUnpackedBytes = if (payloadBytes > 0L) (payloadBytes * 19L) / 10L else 600L * 1024L * 1024L
+        val installed = ready.isFile && ready.readText() == version &&
+            root.resolve("jdk/release").isFile && root.resolve("sdk/platforms/android-36/android.jar").isFile
+        if (!installed) {
+            // Remove an interrupted installation without following native symlinks.
+            if (root.exists()) deleteTreeWithoutFollowingLinks(root)
+            val estimatedUnpackedBytes = assets.open("runtime-bytes").bufferedReader().use { it.readText().trim().toLong() }
             val estimatedTotalMiB = (estimatedUnpackedBytes / (1024L * 1024L)).coerceAtLeast(1L)
             val availableBytes = StatFs(context.filesDir.absolutePath).availableBytes
             val minRequiredBytes = estimatedUnpackedBytes + 256L * 1024L * 1024L
@@ -300,7 +304,7 @@ internal class EmbeddedRuntime(private val context: Context) {
                 val output = resolve(root, destination)
                 output.parentFile?.mkdirs()
                 when (kind) {
-                    "file" -> if (!ready.isFile) {
+                    "file" -> if (!installed || !output.isFile || output.length() != source.length()) {
                         Files.deleteIfExists(output.toPath())
                         output.outputStream().use { stream ->
                             source.inputStream().use { input -> input.copyTo(stream) }
@@ -317,7 +321,11 @@ internal class EmbeddedRuntime(private val context: Context) {
         }
 
         BundledJdk.repairLinks(root, nativeDir)
-        ready.writeText(version)
+        if (!installed) {
+            val marker = root.resolve(".ready.tmp")
+            marker.writeText(version)
+            Files.move(marker.toPath(), ready.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        }
         return root
     }
 
